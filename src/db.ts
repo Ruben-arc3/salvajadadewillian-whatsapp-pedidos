@@ -89,11 +89,18 @@ export function readCart(session: Session): CartItem[] {
   }
 }
 
-export async function addToCart(env: Env, session: Session, product: Product): Promise<CartItem[]> {
+export async function addToCart(
+  env: Env,
+  session: Session,
+  product: Product,
+  quantity = 1,
+  notes = "",
+): Promise<CartItem[]> {
   const cart = readCart(session);
-  const item = cart.find((entry) => entry.productId === product.id);
-  if (item) item.quantity += 1;
-  else cart.push({ productId: product.id, name: product.nombre, price: product.precio, quantity: 1 });
+  const cleanNotes = notes.trim().slice(0, 200);
+  const item = cart.find((entry) => entry.productId === product.id && (entry.notes ?? "") === cleanNotes);
+  if (item) item.quantity += quantity;
+  else cart.push({ productId: product.id, name: product.nombre, price: product.precio, quantity, ...(cleanNotes ? { notes: cleanNotes } : {}) });
   session.carrito_json = JSON.stringify(cart);
   if (!session.paso.startsWith("AGREGANDO_A_PEDIDO:")) session.paso = "ELIGIENDO_PRODUCTOS";
   await saveSession(env, session);

@@ -1,6 +1,6 @@
 import { addToCart, getCategories, getProduct, getProducts, getSession, readCart, saveOrder, saveSession } from "./db";
 import type { CartItem, Env, Session, WhatsAppMessage } from "./types";
-import { sendButtons, sendCategoryList, sendProductList, sendText } from "./whatsapp";
+import { sendButtons, sendCartActionList, sendCategoryList, sendProductList, sendText } from "./whatsapp";
 
 function textOf(message: WhatsAppMessage): string {
   return message.text?.body?.trim() ?? "";
@@ -19,13 +19,17 @@ function total(cart: CartItem[]): number {
 }
 
 function cartSummary(cart: CartItem[]): string {
-  const lines = cart.map((item) => `• ${item.quantity} × ${item.name} — $${(item.price * item.quantity).toLocaleString("es-CO")}`);
+  const lines = cart.map((item) => `• ${item.quantity} × ${item.name} — $${(item.price * item.quantity).toLocaleString("es-CO")}${item.notes ? `\n  Indicaciones: ${item.notes}` : ""}`);
   return `${lines.join("\n")}\n\nTotal: $${total(cart).toLocaleString("es-CO")}`;
+}
+
+function cartItemKey(item: CartItem): string {
+  return `${item.productId}\u0000${(item.notes ?? "").trim().toLocaleLowerCase()}`;
 }
 
 function additionsSince(base: CartItem[], updated: CartItem[]): CartItem[] {
   return updated.flatMap((item) => {
-    const previous = base.find((entry) => entry.productId === item.productId)?.quantity ?? 0;
+    const previous = base.find((entry) => cartItemKey(entry) === cartItemKey(item))?.quantity ?? 0;
     const added = item.quantity - previous;
     return added > 0 ? [{ ...item, quantity: added }] : [];
   });
@@ -35,11 +39,30 @@ function mergeAdditions(previousJson: string, newlyAdded: CartItem[]): CartItem[
   let previous: CartItem[] = [];
   try { previous = JSON.parse(previousJson) as CartItem[]; } catch { /* start a fresh addition log */ }
   for (const added of newlyAdded) {
-    const existing = previous.find((item) => item.productId === added.productId);
+    const existing = previous.find((item) => cartItemKey(item) === cartItemKey(added));
     if (existing) existing.quantity += added.quantity;
     else previous.push({ ...added });
   }
   return previous;
+}
+
+function editingOrderId(step: string): number | null {
+  const match = step.match(/^AGREGANDO_A_PEDIDO:(\d+)(?::|$)/);
+  return match ? Number(match[1]) : null;
+}
+
+function quantityPromptState(step: string): { orderId: number | null; productId: string } | null {
+  const edit = step.match(/^AGREGANDO_A_PEDIDO:(\d+):CANTIDAD:(.+)$/);
+  if (edit) return { orderId: Number(edit[1]), productId: edit[2] };
+  const fresh = step.match(/^PIDIENDO_CANTIDAD:(.+)$/);
+  return fresh ? { orderId: null, productId: fresh[1] } : null;
+}
+
+function instructionsPromptState(step: string): { orderId: number | null; productId: string; quantity: number } | null {
+  const edit = step.match(/^AGREGANDO_A_PEDIDO:(\d+):INDICACIONES:(.+):(\d+)$/);
+  if (edit) return { orderId: Number(edit[1]), productId: edit[2], quantity: Number(edit[3]) };
+  const fresh = step.match(/^PIDIENDO_INDICACIONES:(.+):(\d+)$/);
+  return fresh ? { orderId: null, productId: fresh[1], quantity: Number(fresh[2]) } : null;
 }
 
 async function showHome(env: Env, phone: string): Promise<void> {
@@ -49,25 +72,15 @@ async function showHome(env: Env, phone: string): Promise<void> {
     { id: "ORDER", title: "Hacer pedido" },
     { id: "INFO", title: "Horario y ubicación" },
   ]);
-  const pending = await env.DB.prepare(
-    "SELECT id FROM pedidos WHERE telefono = ? AND estado IN ('RECIBIDO','TERMINADO') ORDER BY id DESC LIMIT 1",
-  ).bind(phone).first<{ id: number }>();
-  if (pending) await showCancelOption(env, phone, `Opciones para tu pedido #${pending.id}:`);
 }
 
-async function showCancelOption(env: Env, phone: string, prompt = "¿Deseas cancelar este pedido?"): Promise<void> {
-  await sendButtons(env, phone, prompt, [{ id: "CANCEL_ORDER", title: "Cancelar" }]);
-}
-
-async function showMenu(env: Env, phone: string, cancellable = false): Promise<void> {
+async function showMenu(env: Env, phone: string): Promise<void> {
   const categories = await getCategories(env);
   if (!categories.length) {
     await sendText(env, phone, "Estamos actualizando el menú. Escríbenos en unos minutos o pide hablar con un encargado.");
-    if (cancellable) await showCancelOption(env, phone);
     return;
   }
   await sendCategoryList(env, phone, categories);
-  if (cancellable) await showCancelOption(env, phone);
 }
 
 async function askPayment(env: Env, session: Session): Promise<void> {
@@ -76,7 +89,6 @@ async function askPayment(env: Env, session: Session): Promise<void> {
   await sendButtons(env, session.telefono, "¿Cómo deseas pagar?", [
     { id: "PAYMENT:TRANSFER", title: "Transferencia" },
     { id: "PAYMENT:CASH", title: "Efectivo" },
-    { id: "CANCEL_ORDER", title: "Cancelar" },
   ]);
 }
 
@@ -109,8 +121,7 @@ function isCancellationRequest(command: string, id: string, step: string): boole
 
 async function cancelOrder(env: Env, session: Session): Promise<void> {
   const phone = session.telefono;
-  const editingMatch = session.paso.match(/^AGREGANDO_A_PEDIDO:(\d+)$/);
-  const editingOrderId = editingMatch ? Number(editingMatch[1]) : null;
+  const editOrderId = editingOrderId(session.paso);
   const isDraft = [
     "ELIGIENDO_PRODUCTOS",
     "PIDIENDO_ENTREGA",
@@ -119,9 +130,9 @@ async function cancelOrder(env: Env, session: Session): Promise<void> {
     "PIDIENDO_UBICACION",
     "PIDIENDO_METODO_PAGO",
     "CONFIRMANDO",
-  ].includes(session.paso);
+  ].includes(session.paso) || ["PIDIENDO_CANTIDAD:", "PIDIENDO_INDICACIONES:"].some((prefix) => session.paso.startsWith(prefix));
 
-  if (isDraft && !editingOrderId) {
+  if (isDraft && !editOrderId) {
     clearOrderDraft(session);
     await saveSession(env, session);
     await sendText(env, phone, "Cancelé el pedido en curso. No se envió al restaurante ni se registró. Cuando quieras, puedes empezar de nuevo.");
@@ -129,9 +140,9 @@ async function cancelOrder(env: Env, session: Session): Promise<void> {
     return;
   }
 
-  const pending = editingOrderId
+  const pending = editOrderId
     ? await env.DB.prepare("SELECT id, estado FROM pedidos WHERE id = ? AND telefono = ? AND estado IN ('RECIBIDO','TERMINADO')")
-      .bind(editingOrderId, phone).first<{ id: number; estado: string }>()
+      .bind(editOrderId, phone).first<{ id: number; estado: string }>()
     : await env.DB.prepare("SELECT id, estado FROM pedidos WHERE telefono = ? AND estado IN ('RECIBIDO','TERMINADO') ORDER BY id DESC LIMIT 1")
       .bind(phone).first<{ id: number; estado: string }>();
 
@@ -161,7 +172,7 @@ async function cancelOrder(env: Env, session: Session): Promise<void> {
     return;
   }
 
-  if (isDraft || editingOrderId) {
+  if (isDraft || editOrderId) {
     clearOrderDraft(session);
     await saveSession(env, session);
   }
@@ -215,14 +226,15 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     session.carrito_base_json = activeOrder.carrito_json;
     await saveSession(env, session);
     await sendText(env, phone, "Claro, elige los productos que deseas agregar. Al terminar, toca “Continuar” para guardar los cambios en tu pedido.");
-    await showMenu(env, phone, true);
+    await showMenu(env, phone);
     return;
   }
 
   if (id === "MENU" || id === "ORDER") {
     session.paso = "ELIGIENDO_PRODUCTOS";
     await saveSession(env, session);
-    await showMenu(env, phone, true);
+    if (id === "ORDER") await sendText(env, phone, "Para cancelar tu pedido en cualquier momento, escribe Cancelar.");
+    await showMenu(env, phone);
     return;
   }
   if (id === "INFO" || command === "horario" || command === "ubicacion" || command === "ubicación") {
@@ -231,7 +243,73 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     return;
   }
   if (id === "MORE") {
-    await showMenu(env, phone, true);
+    await showMenu(env, phone);
+    return;
+  }
+  if (id === "CHANGE_ORDER") {
+    const orderId = editingOrderId(session.paso);
+    if (orderId !== null) {
+      session.paso = `AGREGANDO_A_PEDIDO:${orderId}`;
+      session.carrito_json = session.carrito_base_json || "[]";
+      await saveSession(env, session);
+      await sendText(env, phone, "Descarté lo que estabas agregando. Tu pedido original sigue igual; elige de nuevo los productos que quieres agregar.");
+    } else {
+      session.paso = "ELIGIENDO_PRODUCTOS";
+      session.carrito_json = "[]";
+      session.carrito_base_json = "[]";
+      await saveSession(env, session);
+      await sendText(env, phone, "Borré los productos seleccionados. Elige de nuevo lo que deseas pedir.");
+    }
+    await showMenu(env, phone);
+    return;
+  }
+  const quantityState = quantityPromptState(session.paso);
+  if (quantityState) {
+    const quantityText = id.startsWith("QUANTITY:") ? id.slice("QUANTITY:".length) : text;
+    const quantity = /^\d{1,2}$/.test(quantityText) ? Number(quantityText) : 0;
+    if (quantity < 1 || quantity > 99) {
+      await sendText(env, phone, "Escribe una cantidad entre 1 y 99, o elige 1, 2 o 3 en los botones.");
+      return;
+    }
+    const product = await getProduct(env, quantityState.productId);
+    if (!product) {
+      await sendText(env, phone, "Ese producto ya no está disponible. Te muestro el menú actualizado.");
+      session.paso = quantityState.orderId ? `AGREGANDO_A_PEDIDO:${quantityState.orderId}` : "ELIGIENDO_PRODUCTOS";
+      await saveSession(env, session);
+      await showMenu(env, phone);
+      return;
+    }
+    session.paso = quantityState.orderId
+      ? `AGREGANDO_A_PEDIDO:${quantityState.orderId}:INDICACIONES:${product.id}:${quantity}`
+      : `PIDIENDO_INDICACIONES:${product.id}:${quantity}`;
+    await saveSession(env, session);
+    await sendButtons(env, phone, `¿Alguna indicación para ${quantity} × ${product.nombre}? Por ejemplo: “sin cebolla”. Escribe “Ninguna” si no hay cambios. Las adiciones con costo se agregan como productos desde la categoría Adiciones.`, [
+      { id: "NO_NOTES", title: "Ninguna" },
+    ]);
+    return;
+  }
+  const instructionsState = instructionsPromptState(session.paso);
+  if (instructionsState) {
+    const hasNoNotes = id === "NO_NOTES" || ["ninguna", "ninguno", "no", "sin indicaciones"].includes(command);
+    if (!hasNoNotes && !text) {
+      await sendText(env, phone, "Escribe una indicación (por ejemplo, “sin cebolla”) o toca “Ninguna”.");
+      return;
+    }
+    const product = await getProduct(env, instructionsState.productId);
+    if (!product) {
+      await sendText(env, phone, "Ese producto ya no está disponible. Te muestro el menú actualizado.");
+      session.paso = instructionsState.orderId ? `AGREGANDO_A_PEDIDO:${instructionsState.orderId}` : "ELIGIENDO_PRODUCTOS";
+      await saveSession(env, session);
+      await showMenu(env, phone);
+      return;
+    }
+    session.paso = instructionsState.orderId
+      ? `AGREGANDO_A_PEDIDO:${instructionsState.orderId}`
+      : "ELIGIENDO_PRODUCTOS";
+    const notes = hasNoNotes ? "" : text.slice(0, 200);
+    const cart = await addToCart(env, session, product, instructionsState.quantity, notes);
+    const itemNote = notes ? `\nIndicación: ${notes}` : "";
+    await sendCartActionList(env, phone, `Agregué ${instructionsState.quantity} × ${product.nombre}.${itemNote}\n\n${cartSummary(cart)}\n\n¿Qué deseas hacer ahora?`);
     return;
   }
   if (id.startsWith("CATEGORY:")) {
@@ -239,11 +317,10 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     const categories = await getCategories(env);
     const category = categories[index];
     if (!category) {
-      await showMenu(env, phone, true);
+      await showMenu(env, phone);
       return;
     }
     await sendProductList(env, phone, await getProducts(env, category));
-    await showCancelOption(env, phone);
     return;
   }
   if (id === "CHECKOUT") {
@@ -282,7 +359,6 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     await sendButtons(env, phone, "¿Lo deseas a domicilio o lo recogerás en el local?", [
       { id: "DELIVERY:HOME", title: "Domicilio" },
       { id: "DELIVERY:PICKUP", title: "Recoger en el local" },
-      { id: "CANCEL_ORDER", title: "Cancelar" },
     ]);
     return;
   }
@@ -290,16 +366,19 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     const product = await getProduct(env, id.slice("PRODUCT:".length));
     if (!product) {
       await sendText(env, phone, "Ese producto ya no está disponible. Te muestro el menú actualizado.");
-      await showMenu(env, phone, true);
+      await showMenu(env, phone);
       return;
     }
-    const cart = await addToCart(env, session, product);
-    await sendButtons(env, phone, `Agregué ${product.nombre}.\n\n${cartSummary(cart)}\n\n¿Deseas agregar algo más o continuar?`, [
-      { id: "MORE", title: "Agregar otro" },
-      { id: "CHECKOUT", title: "Continuar" },
-      { id: "HUMAN", title: "Hablar encargado" },
+    const orderId = editingOrderId(session.paso);
+    session.paso = orderId
+      ? `AGREGANDO_A_PEDIDO:${orderId}:CANTIDAD:${product.id}`
+      : `PIDIENDO_CANTIDAD:${product.id}`;
+    await saveSession(env, session);
+    await sendButtons(env, phone, `¿Cuántas unidades de ${product.nombre} deseas? También puedes escribir una cantidad entre 1 y 99.`, [
+      { id: "QUANTITY:1", title: "1" },
+      { id: "QUANTITY:2", title: "2" },
+      { id: "QUANTITY:3", title: "3" },
     ]);
-    await showCancelOption(env, phone);
     return;
   }
 
@@ -321,10 +400,7 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     } else {
       session.paso = "PIDIENDO_DIRECCION";
       await saveSession(env, session);
-      await sendButtons(env, phone, "Gracias. Escríbeme la dirección completa para el domicilio (barrio, calle/carrera, número y alguna referencia).", [
-        { id: "HUMAN", title: "Hablar encargado" },
-        { id: "CANCEL_ORDER", title: "Cancelar" },
-      ]);
+      await sendText(env, phone, "Gracias. Escríbeme la dirección completa para el domicilio (barrio, calle/carrera, número y alguna referencia). Si necesitas ayuda, escribe “Hablar con un encargado”.");
     }
     return;
   }
@@ -334,8 +410,6 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
     await saveSession(env, session);
     await sendButtons(env, phone, "Ahora comparte tu ubicación en tiempo real o ubicación actual desde el clip ➕ → Ubicación → Enviar ubicación actual. Cuando WhatsApp la envíe, la guardaré en el pedido.", [
       { id: "SKIP_LOCATION", title: "Omitir ubicación" },
-      { id: "HUMAN", title: "Hablar encargado" },
-      { id: "CANCEL_ORDER", title: "Cancelar" },
     ]);
     return;
   }
@@ -362,7 +436,7 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
       : `Entrega: Domicilio\nDirección: ${session.direccion}\n${location}`;
     await sendButtons(env, phone, `Confirma tu pedido:\n${cartSummary(cart)}\n\nNombre: ${session.nombre_cliente}\n${deliverySummary}\nPago: ${session.metodo_pago}`, [
       { id: "CONFIRM_ORDER", title: "Confirmar pedido" },
-      { id: "CANCEL_ORDER", title: "Cancelar" },
+      { id: "MORE", title: "Agregar algo" },
       { id: "HUMAN", title: "Hablar encargado" },
     ]);
     return;
@@ -400,7 +474,7 @@ export async function handleMessage(env: Env, message: WhatsAppMessage): Promise
   }
   if (session.paso === "ELIGIENDO_PRODUCTOS") {
     await sendText(env, phone, "Elige un producto de la lista. También puedes escribir “Hablar con un encargado”.");
-    await showMenu(env, phone, true);
+    await showMenu(env, phone);
     return;
   }
   await showHome(env, phone);

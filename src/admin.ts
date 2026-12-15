@@ -282,9 +282,9 @@ function loginPage(message = ""): Response {
 
 function cartItems(json: string): string {
   try {
-    const items = JSON.parse(json) as Array<{ name?: string; quantity?: number; price?: number }>;
+    const items = JSON.parse(json) as Array<{ name?: string; quantity?: number; price?: number; notes?: string; modifiers?: string[] }>;
     if (!Array.isArray(items)) return "";
-    return items.map((item) => `<div>${escapeHtml(item.quantity ?? 1)} × ${escapeHtml(item.name ?? "Producto")} <span class="muted">$${Number(item.price ?? 0).toLocaleString("es-CO")}</span></div>`).join("");
+    return items.map((item) => `<div>${escapeHtml(item.quantity ?? 1)} × ${escapeHtml(item.name ?? "Producto")} <span class="muted">$${Number(item.price ?? 0).toLocaleString("es-CO")}</span>${item.modifiers?.length ? `<small>Adiciones: ${escapeHtml(item.modifiers.join(", "))}</small>` : ""}${item.notes ? `<small>Indicaciones: ${escapeHtml(item.notes)}</small>` : ""}</div>`).join("");
   } catch {
     return "";
   }

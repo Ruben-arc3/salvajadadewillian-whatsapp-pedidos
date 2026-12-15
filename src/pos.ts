@@ -5,7 +5,7 @@ type Role = "ADMIN" | "CAJERO";
 interface Principal { userId: string; name: string; role: Role; expiresAt: number }
 interface SyncEvent { client_uuid: string; type: string; payload: Record<string, unknown> }
 interface Product { id: string; nombre: string; precio: number; disponible: number }
-interface Ingredient { id: string; existencia: number; costo_unitario: number }
+interface Ingredient { id: string; nombre: string; existencia: number; costo_unitario: number }
 
 const response = (body: unknown, status = 200) => Response.json(body, {
   status, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
@@ -125,9 +125,9 @@ async function adminPrincipal(request: Request, env: Env): Promise<Principal | R
   return user.role === "ADMIN" ? user : response({ message: "Esta acción requiere el rol ADMIN." }, 403);
 }
 
-async function openShift(env: Env, user: Principal, id: string) {
-  return env.DB.prepare("SELECT id,base_inicial FROM turnos WHERE id=? AND usuario_id=? AND estado='ABIERTO'")
-    .bind(id, user.userId).first<{ id: string; base_inicial: number }>();
+async function openShift(env: Env, id: string) {
+  return env.DB.prepare("SELECT id,base_inicial,usuario_id FROM turnos WHERE id=? AND estado='ABIERTO'")
+    .bind(id).first<{ id: string; base_inicial: number; usuario_id: string }>();
 }
 
 async function previousSyncResult(env: Env, id: string): Promise<Record<string, unknown> | null> {
@@ -159,37 +159,48 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const shift = text(p.shift_id);
     const opening = money(p.opening_cash);
     if (!uuid(shift) || opening === null) throw new Error("Datos de apertura inválidos.");
-    if (await env.DB.prepare("SELECT id FROM turnos WHERE usuario_id=? AND estado='ABIERTO'").bind(user.userId).first()) {
-      throw new Error("Ya tienes un turno abierto.");
+    const active = await env.DB.prepare("SELECT id,base_inicial FROM turnos WHERE estado='ABIERTO' LIMIT 1").first<{id:string;base_inicial:number}>();
+    if (active) {
+      // Offline clients may have queued an opening while this user's shift was
+      // already opened from another device. Treat it as the same opening and
+      // let /api/sync remap following local events to the canonical shift ID.
+      await env.DB.batch([
+        audit(env,id,user,"SINCRONIZAR_APERTURA_TURNO","TURNO",active.id,"Apertura local vinculada al turno abierto",{local_shift_id:shift,opening_cash:opening,server_opening_cash:Number(active.base_inicial)}),
+        receipt(env,id,user,event.type,{shift_id:active.id,opening_cash:Number(active.base_inicial),local_shift_id:shift,linked:true}),
+      ]);
+      return {client_uuid:id,shift_id:active.id,opening_cash:Number(active.base_inicial),local_shift_id:shift,linked:true};
     }
     await env.DB.batch([
       env.DB.prepare("INSERT INTO turnos (id,usuario_id,base_inicial) VALUES (?,?,?)").bind(shift, user.userId, opening),
       audit(env,id,user,"ABRIR_TURNO","TURNO",shift,"Apertura de caja",{ opening_cash: opening }),
       receipt(env,id,user,event.type,{ shift_id: shift }),
     ]);
-    return { client_uuid: id, shift_id: shift };
+    return { client_uuid: id, shift_id: shift, opening_cash: opening };
   }
 
   if (event.type === "shift_close") {
     const shiftId = text(p.shift_id);
     const countedCash = money(p.counted_cash);
     const countedTransfer = money(p.counted_transfer);
-    const shift = shiftId ? await openShift(env,user,shiftId) : null;
+    const shift = shiftId ? await openShift(env,shiftId) : null;
     if (!shift || countedCash === null || countedTransfer === null) throw new Error("Turno abierto o valores de cierre inválidos.");
+    if (shift.usuario_id !== user.userId && user.role !== "ADMIN") throw new Error("Solo quien abrió la caja o un ADMIN puede cerrarla.");
     const sales = await env.DB.prepare("SELECT COALESCE(SUM(efectivo),0) AS cash,COALESCE(SUM(transferencia),0) AS transfer FROM ventas WHERE turno_id=? AND estado='CONFIRMADA'")
       .bind(shiftId).first<{ cash: number; transfer: number }>();
     const wa = await env.DB.prepare("SELECT COALESCE(SUM(monto_efectivo),0) AS cash,COALESCE(SUM(monto_transferencia),0) AS transfer FROM ingresos WHERE turno_id=?")
       .bind(shiftId).first<{ cash: number; transfer: number }>();
-    const cashMoves = await env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN tipo='APORTE_BASE' THEN monto ELSE -monto END),0) AS net FROM movimientos_caja WHERE turno_id=?")
+    const cashMoves = await env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN tipo='APORTE_BASE' THEN monto WHEN metodo_pago='Efectivo' THEN -monto ELSE 0 END),0) AS net FROM movimientos_caja WHERE turno_id=?")
       .bind(shiftId).first<{ net: number }>();
+    const transferExpenses = await env.DB.prepare("SELECT COALESCE(SUM(monto),0) AS total FROM movimientos_caja WHERE turno_id=? AND tipo='GASTO' AND metodo_pago='Transferencia'")
+      .bind(shiftId).first<{ total: number }>();
     const expectedCash = Number(shift.base_inicial) + Number(sales?.cash || 0) + Number(wa?.cash || 0) + Number(cashMoves?.net || 0);
-    const expectedTransfer = Number(sales?.transfer || 0) + Number(wa?.transfer || 0);
+    const expectedTransfer = Number(sales?.transfer || 0) + Number(wa?.transfer || 0) - Number(transferExpenses?.total || 0);
     const result = { client_uuid:id, shift_id:shiftId, expected_cash:expectedCash, expected_transfer:expectedTransfer, difference_cash:countedCash-expectedCash, difference_transfer:countedTransfer-expectedTransfer };
     await env.DB.batch([
       env.DB.prepare("INSERT INTO cierres_turno (turno_id,usuario_id,efectivo_contado,transferencia_contada,efectivo_esperado,transferencia_esperada,diferencia_efectivo,diferencia_transferencia,client_uuid) VALUES (?,?,?,?,?,?,?,?,?)")
         .bind(shiftId,user.userId,countedCash,countedTransfer,expectedCash,expectedTransfer,countedCash-expectedCash,countedTransfer-expectedTransfer,id),
-      env.DB.prepare("UPDATE turnos SET estado='CERRADO',cerrado_en=CURRENT_TIMESTAMP,efectivo_contado=?,transferencia_contada=?,efectivo_esperado=?,transferencia_esperada=?,diferencia_efectivo=?,diferencia_transferencia=? WHERE id=? AND usuario_id=? AND estado='ABIERTO'")
-        .bind(countedCash,countedTransfer,expectedCash,expectedTransfer,countedCash-expectedCash,countedTransfer-expectedTransfer,shiftId,user.userId),
+      env.DB.prepare("UPDATE turnos SET estado='CERRADO',cerrado_en=CURRENT_TIMESTAMP,efectivo_contado=?,transferencia_contada=?,efectivo_esperado=?,transferencia_esperada=?,diferencia_efectivo=?,diferencia_transferencia=? WHERE id=? AND estado='ABIERTO'")
+        .bind(countedCash,countedTransfer,expectedCash,expectedTransfer,countedCash-expectedCash,countedTransfer-expectedTransfer,shiftId),
       audit(env,id,user,"CERRAR_TURNO","TURNO",shiftId,"Cierre ciego de caja",result),
       receipt(env,id,user,event.type,result),
     ]);
@@ -201,12 +212,13 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const kind = text(p.movement_type);
     const amount = money(p.amount);
     const reason = text(p.note);
-    if (!shiftId || !["GASTO","APORTE_BASE"].includes(kind) || amount === null || amount < 1 || !reason) throw new Error("Movimiento: tipo, turno, valor y motivo obligatorios.");
-    if (!(await openShift(env,user,shiftId))) throw new Error("El turno no está abierto.");
+    const paymentMethod = text(p.payment_method) || "Efectivo";
+    if (!shiftId || !["GASTO","APORTE_BASE"].includes(kind) || amount === null || amount < 1 || !reason || !["Efectivo","Transferencia"].includes(paymentMethod) || (kind === "APORTE_BASE" && paymentMethod !== "Efectivo")) throw new Error("Movimiento: tipo, turno, valor, medio de pago y motivo válidos son obligatorios.");
+    if (!(await openShift(env,shiftId))) throw new Error("El turno no está abierto.");
     await env.DB.batch([
-      env.DB.prepare("INSERT INTO movimientos_caja (client_uuid,turno_id,usuario_id,tipo,monto,nota,referencia) VALUES (?,?,?,?,?,?,?)")
-        .bind(id,shiftId,user.userId,kind,amount,reason,text(p.reference)||null),
-      audit(env,id,user,kind,"CAJA",shiftId,reason,{ amount, reference:p.reference||null }),
+      env.DB.prepare("INSERT INTO movimientos_caja (client_uuid,turno_id,usuario_id,tipo,monto,nota,referencia,metodo_pago) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(id,shiftId,user.userId,kind,amount,reason,text(p.reference)||null,paymentMethod),
+      audit(env,id,user,kind,"CAJA",shiftId,reason,{ amount, payment_method:paymentMethod, reference:p.reference||null }),
       receipt(env,id,user,event.type),
     ]);
     return { client_uuid:id };
@@ -220,7 +232,7 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     if (!Number.isSafeInteger(orderId) || orderId < 1 || cash === null || transfer === null) {
       throw new Error("Datos de entrega del pedido local inválidos.");
     }
-    if (!(await openShift(env,user,shiftId))) throw new Error("Abre un turno antes de entregar pedidos.");
+    if (!(await openShift(env,shiftId))) throw new Error("Abre un turno antes de entregar pedidos.");
     const order = await env.DB.prepare("SELECT total,estado,origen,metodo_pago,costo_insumos FROM pedidos WHERE id=?")
       .bind(orderId).first<{total:number;estado:string;origen:string;metodo_pago:string;costo_insumos:number}>();
     if (!order || order.origen !== "LOCAL" || order.estado !== "TERMINADO") {
@@ -249,7 +261,7 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const cash = order.metodo_pago.toLowerCase() === "efectivo";
     const total = Number(order.total);
     if (order.estado === "TERMINADO") {
-      if (!(await openShift(env,user,shiftId))) throw new Error("Abre un turno antes de entregar pedidos.");
+      if (!(await openShift(env,shiftId))) throw new Error("Abre un turno antes de entregar pedidos.");
       let recipe: Array<{ingredient_id:string;quantity:number;unit_cost:number}>;
       try { recipe = JSON.parse(order.receta_snapshot_json || "[]") as typeof recipe; }
       catch { throw new Error("No se pudo leer la receta histórica del pedido."); }
@@ -300,7 +312,7 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const orderId=Number(p.order_id);const next=text(p.status);const reason=text(p.reason);
     if(!Number.isSafeInteger(orderId)||orderId<1||!['TERMINADO','CANCELADO'].includes(next)||(next==='CANCELADO'&&!reason))throw new Error("Estado o motivo de cancelación inválido.");
     const shiftId=text(p.shift_id);
-    if(next==='TERMINADO'&&!(await openShift(env,user,shiftId)))throw new Error("Abre un turno antes de terminar pedidos.");
+    if(next==='TERMINADO'&&!(await openShift(env,shiftId)))throw new Error("Abre un turno antes de terminar pedidos.");
     const order=await env.DB.prepare("SELECT estado,origen,receta_snapshot_json,insumos_consumidos FROM pedidos WHERE id=?").bind(orderId).first<{estado:string;origen:string;receta_snapshot_json:string;insumos_consumidos:number}>();
     if(!order||!['RECIBIDO','TERMINADO'].includes(order.estado))throw new Error("El pedido ya no permite cambiar de estado.");
     if(next==='TERMINADO'&&order.estado!=='RECIBIDO')throw new Error("El pedido no está recibido.");
@@ -334,12 +346,18 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const quantity = Number(p.quantity);
     const reason = text(p.reason);
     const totalCost = Number(p.total_cost || 0);
-    const item = await env.DB.prepare("SELECT existencia,costo_unitario FROM insumos WHERE id=? AND activo=1")
+    const registerCash = p.register_cash === true;
+    const shiftId = text(p.shift_id);
+    const paymentMethod = text(p.payment_method);
+    const kind = event.type === "inventory_purchase" ? "COMPRA" : event.type === "inventory_loss" ? (text(p.loss_type) === "CONSUMO_INTERNO" ? "CONSUMO_INTERNO" : "MERMA") : "AJUSTE";
+    const item = await env.DB.prepare("SELECT nombre,existencia,costo_unitario FROM insumos WHERE id=? AND activo=1")
       .bind(itemId).first<Ingredient>();
-    if (!item || !Number.isFinite(quantity) || quantity === 0 || !reason || !Number.isFinite(totalCost) || totalCost < 0) {
+    if (!item || !Number.isFinite(quantity) || quantity === 0 || !reason || !Number.isFinite(totalCost) || totalCost < 0 || (kind === "COMPRA" && (!Number.isSafeInteger(totalCost) || totalCost < 1))) {
       throw new Error("Insumo, cantidad, costo y motivo requeridos.");
     }
-    const kind = event.type === "inventory_purchase" ? "COMPRA" : event.type === "inventory_loss" ? (text(p.loss_type) === "CONSUMO_INTERNO" ? "CONSUMO_INTERNO" : "MERMA") : "AJUSTE";
+    if (kind === "COMPRA" && registerCash && (!shiftId || !["Efectivo","Transferencia"].includes(paymentMethod) || !(await openShift(env,shiftId)))) {
+      throw new Error("Para cargar el pago a caja, abre el turno y selecciona efectivo o transferencia.");
+    }
     if((kind==='COMPRA'&&quantity<=0)||(kind!=='AJUSTE'&&kind!=='COMPRA'&&quantity<=0))throw new Error("La cantidad debe ser positiva para compras y mermas; usa negativo solo en ajustes.");
     const delta = kind === "COMPRA" ? Math.abs(quantity) : kind==='AJUSTE' ? quantity : -Math.abs(quantity);
     if (Number(item.existencia) + delta < 0) throw new Error("El ajuste excede las existencias disponibles.");
@@ -351,9 +369,13 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
       env.DB.prepare("UPDATE insumos SET existencia=existencia+?,costo_unitario=CASE WHEN ?='COMPRA' AND existencia+?>0 THEN ((existencia*costo_unitario)+?)/(existencia+?) ELSE costo_unitario END,actualizado_en=CURRENT_TIMESTAMP WHERE id=?")
         .bind(delta,kind,delta,totalCost,delta,itemId),
       env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo,referencia) VALUES (?,?,?,?,?,?,?,?,?)")
-        .bind(id,itemId,user.userId,text(p.shift_id)||null,kind,delta,unitCost,reason,text(p.reference)||null),
-      audit(env,id,user,kind,"INSUMO",itemId,reason,{ quantity:delta, unit_cost:unitCost, reference:p.reference||null }),
+        .bind(id,itemId,user.userId,registerCash ? shiftId : null,kind,delta,unitCost,reason,text(p.reference)||null),
+      audit(env,id,user,kind,"INSUMO",itemId,reason,{ quantity:delta, unit_cost:unitCost, reference:p.reference||null, cash_registered:registerCash, shift_id:registerCash?shiftId:null, payment_method:registerCash?paymentMethod:null }),
     ];
+    if (kind === "COMPRA" && registerCash) statements.push(
+      env.DB.prepare("INSERT INTO movimientos_caja (client_uuid,turno_id,usuario_id,tipo,monto,nota,referencia,metodo_pago,es_compra_inventario) VALUES (?,?,?,'GASTO',?,?,?,?,1)")
+        .bind(id,shiftId,user.userId,totalCost,"Compra de inventario · "+item.nombre+" · "+reason,itemId,paymentMethod),
+    );
     if(kind==='COMPRA' && newCost!==Number(item.costo_unitario)) statements.push(
       env.DB.prepare("INSERT INTO historial_costos (id,insumo_id,costo_anterior,costo_nuevo,usuario_id,motivo) VALUES (?,?,?,?,?,?)")
         .bind(id+"-cost",itemId,item.costo_unitario,newCost,user.userId,reason),
@@ -364,7 +386,36 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
   }
 
   if (event.type === "sale") return createSale(env,user,event);
+  if (event.type === "manual_sale") return createManualSale(env,user,event);
   throw new Error("Tipo de sincronización no reconocido.");
+}
+
+async function createManualSale(env: Env, user: Principal, event: SyncEvent): Promise<Record<string, unknown>> {
+  const p = event.payload;
+  const shiftId = text(p.shift_id);
+  const amount = money(p.amount);
+  const cash = money(p.cash);
+  const transfer = money(p.transfer);
+  const source = text(p.source);
+  const modality = text(p.modality);
+  if (!shiftId || amount === null || amount < 1 || cash === null || transfer === null || cash + transfer !== amount || !["LOCAL", "WHATSAPP"].includes(source) || !["LOCAL", "DOMICILIO"].includes(modality)) {
+    throw new Error("Monto, pago, origen, modalidad y turno válidos son obligatorios.");
+  }
+  if (!(await openShift(env, shiftId))) throw new Error("El turno no está abierto.");
+  const method = cash > 0 && transfer > 0 ? "Mixto" : cash > 0 ? "Efectivo" : "Transferencia";
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO ventas (client_uuid,turno_id,usuario_id,subtotal,domicilio,efectivo,transferencia,costo_insumos,notas,modalidad,cliente,direccion,origen) VALUES (?,?,?,?,0,?,?,0,'',?,'','',?)")
+      .bind(event.client_uuid, shiftId, user.userId, amount, cash, transfer, modality, source),
+    env.DB.prepare(`INSERT INTO ventas_historial (
+      id,tipo,referencia,pedido_id,origen,cliente,telefono,modalidad,direccion,
+      metodo_pago,efectivo,transferencia,subtotal,domicilio,total,productos_json,vendido_en
+    ) VALUES (?,?,?,?,?,'','',?,'',?,?,?, ?,0,?,'[]',CURRENT_TIMESTAMP)
+    ON CONFLICT(id) DO NOTHING`)
+      .bind("VENTA:" + event.client_uuid, "VENTA", event.client_uuid, null, source, modality, method, cash, transfer, amount, amount),
+    audit(env, event.client_uuid, user, "REGISTRAR_VENTA", "VENTA", event.client_uuid, "Registro manual de venta confirmada", { amount, source, modality, payment_method: method }),
+    receipt(env, event.client_uuid, user, event.type, { total: amount, source, modality, payment_method: method }),
+  ]);
+  return { client_uuid: event.client_uuid, total: amount, source, modality, payment_method: method };
 }
 
 async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<Record<string, unknown>> {
@@ -375,8 +426,9 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
   const transfer = money(p.transfer);
   const delivery = money(p.delivery_fee || 0);
   const modality=text(p.modality||'LOCAL');const customer=text(p.customer);const address=text(p.address);
-  if (!shiftId || !items.length || items.length > 40 || cash === null || transfer === null || delivery === null || !['LOCAL','LLEVAR','DOMICILIO'].includes(modality) || (modality==='DOMICILIO'&&delivery>0&&!address)) throw new Error("Venta incompleta o modalidad/dirección inválida.");
-  if (!(await openShift(env,user,shiftId))) throw new Error("El turno no está abierto.");
+  const source=text(p.source||'LOCAL');
+  if (!shiftId || !items.length || items.length > 40 || cash === null || transfer === null || delivery === null || !['LOCAL','WHATSAPP'].includes(source) || !['LOCAL','LLEVAR','DOMICILIO'].includes(modality) || (modality==='DOMICILIO'&&delivery>0&&!address)) throw new Error("Venta incompleta u origen/modalidad inválida.");
+  if (!(await openShift(env,shiftId))) throw new Error("El turno no está abierto.");
   let subtotal = 0;
   let costTotal = 0;
   const stock = new Map<string,number>();
@@ -413,10 +465,29 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
         .bind(modifierId).all<{insumo_id:string;cantidad:number;costo_unitario:number}>();
       for(const extra of extraRecipe.results){const need=Number(extra.cantidad)*qty;stock.set(extra.insumo_id,(stock.get(extra.insumo_id)||0)+need);stockValue.set(extra.insumo_id,(stockValue.get(extra.insumo_id)||0)+need*Number(extra.costo_unitario));lineCost+=need*Number(extra.costo_unitario);}
     }
+    const inventoryAdditions=Array.isArray(line.inventory_additions)?line.inventory_additions as Array<Record<string,unknown>>:[];
+    for(const addition of inventoryAdditions){
+      const ingredientId=text(addition.ingredient_id);
+      const amount=Number(addition.quantity);
+      const finalPrice=money(addition.final_price);
+      if(!ingredientId||!Number.isFinite(amount)||amount<=0||finalPrice===null)throw new Error("Una adición de inventario tiene datos inválidos.");
+      const ingredient=await env.DB.prepare("SELECT id,nombre,unidad,costo_unitario FROM insumos WHERE id=? AND activo=1").bind(ingredientId).first<{id:string;nombre:string;unidad:string;costo_unitario:number}>();
+      if(!ingredient)throw new Error("Una adición ya no existe en el inventario.");
+      if(ingredient.unidad==="UNIDAD"&&!Number.isSafeInteger(amount))throw new Error("La cantidad de una adición por unidades debe ser entera.");
+      const need=amount*qty;
+      stock.set(ingredientId,(stock.get(ingredientId)||0)+need);
+      stockValue.set(ingredientId,(stockValue.get(ingredientId)||0)+need*Number(ingredient.costo_unitario));
+      lineCost+=need*Number(ingredient.costo_unitario);
+      modifierNames.push(`${amount} ${ingredient.unidad} ${ingredient.nombre}`);
+    }
     const basePrice=Number(product.precio);
-    subtotal += (basePrice+modifierPrice) * qty;
+    const unitPrice=inventoryAdditions.length
+      ? money(inventoryAdditions[inventoryAdditions.length-1].final_price)
+      : basePrice+modifierPrice;
+    if(unitPrice===null)throw new Error("El precio final de la línea no es válido.");
+    subtotal += unitPrice * qty;
     costTotal += lineCost;
-    details.push({ id:event.client_uuid+":"+details.length, product, qty, cost:lineCost/qty, price:basePrice+modifierPrice, modifiers:modifierNames, note:text(line.notes) });
+    details.push({ id:event.client_uuid+":"+details.length, product, qty, cost:lineCost/qty, price:unitPrice, modifiers:modifierNames, note:text(line.notes) });
   }
   const total = subtotal + delivery;
   if (cash + transfer !== total) throw new Error("El pago no coincide con el total de la venta.");
@@ -425,14 +496,14 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
     if (!current || Number(current.existencia) < qty) throw new Error("No hay existencias suficientes para esta venta.");
   }
   const statements = [
-    env.DB.prepare("INSERT INTO ventas (client_uuid,turno_id,usuario_id,subtotal,domicilio,efectivo,transferencia,costo_insumos,notas,modalidad,cliente,direccion) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(event.client_uuid,shiftId,user.userId,subtotal,delivery,cash,transfer,costTotal,text(p.note),modality,customer,address),
+    env.DB.prepare("INSERT INTO ventas (client_uuid,turno_id,usuario_id,subtotal,domicilio,efectivo,transferencia,costo_insumos,notas,modalidad,cliente,direccion,origen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .bind(event.client_uuid,shiftId,user.userId,subtotal,delivery,cash,transfer,costTotal,text(p.note),modality,customer,address,source),
     ...details.map((line) => env.DB.prepare("INSERT INTO venta_detalles (id,venta_uuid,producto_id,nombre_snapshot,cantidad,precio_unitario,costo_unitario,modificadores_json,notas) VALUES (?,?,?,?,?,?,?,?,?)")
       .bind(line.id,event.client_uuid,line.product.id,line.product.nombre,line.qty,line.price,line.cost,JSON.stringify(line.modifiers),line.note)),
     env.DB.prepare(`INSERT INTO ventas_historial (
       id,tipo,referencia,pedido_id,origen,cliente,telefono,modalidad,direccion,
       metodo_pago,efectivo,transferencia,subtotal,domicilio,total,productos_json,vendido_en
-    ) SELECT 'VENTA:' || v.client_uuid,'VENTA',v.client_uuid,NULL,'LOCAL',v.cliente,'',
+    ) SELECT 'VENTA:' || v.client_uuid,'VENTA',v.client_uuid,NULL,v.origen,v.cliente,'',
       v.modalidad,v.direccion,
       CASE WHEN v.efectivo>0 AND v.transferencia>0 THEN 'Mixto'
            WHEN v.efectivo>0 THEN 'Efectivo' ELSE 'Transferencia' END,
@@ -445,7 +516,7 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
     ...[...stock].map(([ingredientId,qty]) => env.DB.prepare("UPDATE insumos SET existencia=existencia-?,actualizado_en=CURRENT_TIMESTAMP WHERE id=? AND existencia>=?").bind(qty,ingredientId,qty)),
     ...[...stock].map(([ingredientId,qty]) => env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo) VALUES (?,?,?,?,'VENTA',?,?,?)")
       .bind(event.client_uuid+":"+ingredientId,ingredientId,user.userId,shiftId,-qty,(stockValue.get(ingredientId)||0)/qty,"Descuento por venta")),
-    audit(env,event.client_uuid,user,"CREAR_VENTA","VENTA",event.client_uuid,text(p.note)||"Venta de mostrador",{total,cash,transfer,costTotal}),
+    audit(env,event.client_uuid,user,"CREAR_VENTA","VENTA",event.client_uuid,text(p.note)||"Venta de mostrador",{total,cash,transfer,costTotal,source}),
     receipt(env,event.client_uuid,user,event.type,{total,cost_insumos:costTotal}),
   ];
   await env.DB.batch(statements);
@@ -489,6 +560,28 @@ async function createLocalOrder(request: Request, env: Env, user: Principal): Pr
       modifierNames.push(modifier.nombre);
       extra += Number(modifier.precio_extra);
     }
+    const inventoryAdditions = Array.isArray(item.inventory_additions)
+      ? item.inventory_additions as Array<Record<string, unknown>>
+      : [];
+    for (const addition of inventoryAdditions) {
+      const ingredientId = text(addition.ingredient_id);
+      const amount = Number(addition.quantity);
+      const finalPrice = money(addition.final_price);
+      if (!ingredientId || !Number.isFinite(amount) || amount <= 0 || finalPrice === null) {
+        return response({message:"Una adición de inventario tiene datos inválidos."},400);
+      }
+      const ingredient = await env.DB.prepare("SELECT id,nombre,unidad,costo_unitario FROM insumos WHERE id=? AND activo=1")
+        .bind(ingredientId).first<{id:string;nombre:string;unidad:string;costo_unitario:number}>();
+      if (!ingredient) return response({message:"Una adición ya no existe en el inventario."},400);
+      if (ingredient.unidad === "UNIDAD" && !Number.isSafeInteger(amount)) {
+        return response({message:"La cantidad de una adición por unidades debe ser entera."},400);
+      }
+      modifierNames.push(`${amount} ${ingredient.unidad} ${ingredient.nombre}`);
+      const used = amount * quantity;
+      const prior = recipeByIngredient.get(ingredientId);
+      recipeByIngredient.set(ingredientId,{ingredient_id:ingredientId,quantity:used+(prior?.quantity||0),unit_cost:Number(ingredient.costo_unitario)});
+      cost += used * Number(ingredient.costo_unitario);
+    }
     const recipe = await env.DB.prepare("SELECT r.insumo_id,r.cantidad,i.costo_unitario FROM recetas r JOIN insumos i ON i.id=r.insumo_id AND i.activo=1 WHERE r.producto_id=?")
       .bind(productId).all<{insumo_id:string;cantidad:number;costo_unitario:number}>();
     for (const row of recipe.results) {
@@ -507,7 +600,10 @@ async function createLocalOrder(request: Request, env: Env, user: Principal): Pr
         cost += amount * Number(row.costo_unitario);
       }
     }
-    const price = Number(product.precio) + extra;
+    const price = inventoryAdditions.length
+      ? money(inventoryAdditions[inventoryAdditions.length-1].final_price)
+      : Number(product.precio) + extra;
+    if (price === null) return response({message:"El precio final de la línea no es válido."},400);
     total += price * quantity;
     cart.push({productId:product.id,name:product.nombre,category:product.categoria,price,quantity,modifiers:modifierNames});
   }
@@ -528,10 +624,22 @@ async function sync(request: Request, env: Env): Promise<Response> {
   const accepted: string[] = [];
   const results: Record<string,unknown>[] = [];
   const rejected: Array<{client_uuid?:string;message:string}> = [];
+  const shiftAliases = new Map<string,string>();
   for (const event of events) {
     try {
       if (!event || !event.payload || typeof event.payload !== "object") throw new Error("Evento inválido.");
-      results.push(await processEvent(env,user,event));
+      const originalShiftId = text(event.payload.shift_id);
+      const canonicalShiftId = originalShiftId ? shiftAliases.get(originalShiftId) : undefined;
+      const normalized = canonicalShiftId
+        ? {...event,payload:{...event.payload,shift_id:canonicalShiftId}}
+        : event;
+      const result = await processEvent(env,user,normalized);
+      if (event.type === "shift_open" && originalShiftId && typeof result.shift_id === "string") {
+        shiftAliases.set(originalShiftId,result.shift_id);
+        results.push({...result,local_shift_id:originalShiftId});
+      } else {
+        results.push(result);
+      }
       accepted.push(event.client_uuid);
     } catch (error) {
       rejected.push({client_uuid:event?.client_uuid,message:error instanceof Error?error.message:"No se pudo sincronizar."});
@@ -632,7 +740,9 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
     return response({product_id:productId,ingredients:validated});
   }
   if (path === "/api/admin/modifiers" && request.method === "POST") {
-    const id=text(body.id)||crypto.randomUUID();const name=text(body.name);const price=money(body.price_extra);
+    const name=text(body.name);const price=money(body.price_extra);
+    const sameName=name?await env.DB.prepare("SELECT id FROM modificadores WHERE nombre=?").bind(name).first<{id:string}>():null;
+    const id=text(body.id)||sameName?.id||crypto.randomUUID();
     const products=Array.isArray(body.product_ids)?body.product_ids.map(text).filter(Boolean):[];
     const ingredients=Array.isArray(body.ingredients)?body.ingredients as Array<Record<string,unknown>>:[];
     const reason=text(body.reason);
@@ -641,6 +751,7 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
     if(old&&!reason)return response({message:"Indica el motivo del cambio de modificador."},400);
     const validated:Array<{id:string;quantity:number}>=[];
     for(const item of ingredients){const ingredientId=text(item.ingredient_id);const quantity=Number(item.quantity);if(!ingredientId||!Number.isFinite(quantity)||quantity<=0)return response({message:"Revisa los insumos adicionales."},400);if(!await env.DB.prepare("SELECT id FROM insumos WHERE id=? AND activo=1").bind(ingredientId).first())return response({message:"No se encontró un insumo adicional."},404);validated.push({id:ingredientId,quantity});}
+    if(validated.length!==1||validated[0].quantity!==1)return response({message:"Cada adición debe corresponder directamente a un solo insumo (1 a 1)."},400);
     const auditId=crypto.randomUUID();
     await env.DB.batch([
       env.DB.prepare("INSERT INTO modificadores (id,nombre,precio_extra) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET nombre=excluded.nombre,precio_extra=excluded.precio_extra,activo=1").bind(id,name,price),
@@ -679,9 +790,9 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     const rows = await env.DB.prepare("SELECT id,nombre AS name,categoria AS category,descripcion AS description,precio AS price,disponible AS available FROM productos WHERE disponible=1 ORDER BY categoria,nombre").all<{id:string;name:string;category:string;description:string;price:number;available:number}>();
     const products=[];
     for(const product of rows.results){const [modifiers,recipe]=await Promise.all([
-      env.DB.prepare("SELECT m.id,m.nombre AS name,m.precio_extra AS price FROM modificadores m JOIN producto_modificadores pm ON pm.modificador_id=m.id WHERE pm.producto_id=? AND m.activo=1 ORDER BY m.nombre").bind(product.id).all(),
+      env.DB.prepare("SELECT m.id,m.nombre AS name,m.precio_extra AS price,COALESCE((SELECT json_group_array(json_object('ingredient_id',r.insumo_id,'quantity',r.cantidad,'unit_cost',i.costo_unitario)) FROM receta_modificadores r JOIN insumos i ON i.id=r.insumo_id WHERE r.modificador_id=m.id AND i.activo=1),'[]') AS ingredients_json FROM modificadores m JOIN producto_modificadores pm ON pm.modificador_id=m.id WHERE pm.producto_id=? AND m.activo=1 ORDER BY m.nombre").bind(product.id).all<Record<string,unknown>>(),
       env.DB.prepare("SELECT r.insumo_id AS ingredient_id,r.cantidad AS quantity,i.costo_unitario AS unit_cost FROM recetas r JOIN insumos i ON i.id=r.insumo_id WHERE r.producto_id=? AND i.activo=1").bind(product.id).all(),
-    ]);products.push({...product,modifiers:modifiers.results,recipe:recipe.results});}
+    ]);products.push({...product,modifiers:modifiers.results.map((item)=>({...item,ingredients:JSON.parse(String(item.ingredients_json||"[]"))})),recipe:recipe.results});}
     return response({products});
   }
   if (path === "/api/pos/orders") {
@@ -694,6 +805,7 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     }
   }
   if (path === "/api/pos/sales-history") {
+    if (user.role !== "ADMIN") return response({message:"El historial de ventas está disponible solo para ADMIN."},403);
     const rows = await env.DB.prepare(`SELECT id,tipo AS type,referencia AS reference,
       pedido_id AS order_id,origen AS source,cliente AS customer_name,
       telefono AS phone,modalidad AS modality,direccion AS address,
@@ -717,31 +829,101 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     return response({records:rows.results});
   }
   if(path==="/api/pos/reports"){
+    if (user.role !== "ADMIN") return response({message:"Los reportes financieros están disponibles solo para ADMIN."},403);
     const start=url.searchParams.get('start')||new Date(Date.now()-6*86400000).toISOString().slice(0,10);
     const end=url.searchParams.get('end')||new Date().toISOString().slice(0,10);
     if(!/^\d{4}-\d{2}-\d{2}$/.test(start)||!/^\d{4}-\d{2}-\d{2}$/.test(end)||start>end)return response({message:"Rango de fechas inválido."},400);
     const range="date(created_en,'-5 hours') BETWEEN ? AND ?";
     try {
-    const [sales,expenses,products,deliveredProducts,hours,closes]=await Promise.all([
+    const [sales,expenses,products,hours,closes,origins]=await Promise.all([
       env.DB.prepare("SELECT COUNT(*) AS tickets,COALESCE(AVG(total),0) AS ticket_promedio,COALESCE(SUM(total),0) AS ingresos,COALESCE(SUM(efectivo),0) AS efectivo,COALESCE(SUM(transferencia),0) AS transferencia,COALESCE(SUM(costo),0) AS costo FROM (SELECT monto AS total,monto_efectivo AS efectivo,monto_transferencia AS transferencia,(SELECT costo_insumos FROM pedidos WHERE pedidos.id=ingresos.pedido_id) AS costo,registrado_en AS created_en FROM ingresos UNION ALL SELECT efectivo+transferencia,efectivo,transferencia,costo_insumos,creado_en FROM ventas WHERE estado='CONFIRMADA') WHERE "+range).bind(start,end).first(),
-      env.DB.prepare("SELECT COALESCE(SUM(monto),0) AS gastos FROM movimientos_caja WHERE tipo='GASTO' AND date(creado_en,'-5 hours') BETWEEN ? AND ?").bind(start,end).first(),
+      env.DB.prepare("SELECT COALESCE(SUM(monto),0) AS gastos FROM movimientos_caja WHERE tipo='GASTO' AND es_compra_inventario=0 AND date(creado_en,'-5 hours') BETWEEN ? AND ?").bind(start,end).first(),
       env.DB.prepare("SELECT producto,SUM(unidades) AS unidades,SUM(ventas) AS ventas,SUM(costo) AS costo FROM (SELECT d.nombre_snapshot AS producto,d.cantidad AS unidades,d.precio_unitario*d.cantidad AS ventas,d.costo_unitario*d.cantidad AS costo FROM venta_detalles d JOIN ventas v ON v.client_uuid=d.venta_uuid WHERE v.estado='CONFIRMADA' AND date(v.creado_en,'-5 hours') BETWEEN ? AND ? UNION ALL SELECT json_extract(line.value,'$.name') AS producto,CAST(json_extract(line.value,'$.quantity') AS INTEGER) AS unidades,CAST(json_extract(line.value,'$.price') AS INTEGER)*CAST(json_extract(line.value,'$.quantity') AS INTEGER) AS ventas,CASE WHEN p.total>0 THEN p.costo_insumos*(CAST(json_extract(line.value,'$.price') AS REAL)*CAST(json_extract(line.value,'$.quantity') AS REAL))/p.total ELSE 0 END AS costo FROM ingresos i JOIN pedidos p ON p.id=i.pedido_id CROSS JOIN json_each(p.carrito_json) line WHERE date(i.registrado_en,'-5 hours') BETWEEN ? AND ?) GROUP BY producto ORDER BY unidades DESC LIMIT 20").bind(start,end,start,end).all(),
-      env.DB.prepare("SELECT json_extract(line.value,'$.productId') AS product_id,json_extract(line.value,'$.name') AS producto,SUM(CAST(json_extract(line.value,'$.quantity') AS INTEGER)) AS unidades,SUM(CAST(json_extract(line.value,'$.price') AS INTEGER)*CAST(json_extract(line.value,'$.quantity') AS INTEGER)) AS ventas,COUNT(DISTINCT p.id) AS pedidos FROM pedidos p CROSS JOIN json_each(p.carrito_json) line WHERE p.estado='ENTREGADO' AND date(p.creado_en,'-5 hours') BETWEEN ? AND ? GROUP BY product_id,producto ORDER BY unidades DESC,producto LIMIT 100").bind(start,end).all(),
       env.DB.prepare("SELECT strftime('%H',creado_en) AS hora,COUNT(*) AS ventas FROM (SELECT creado_en FROM ventas WHERE estado='CONFIRMADA' AND date(creado_en,'-5 hours') BETWEEN ? AND ? UNION ALL SELECT i.registrado_en AS creado_en FROM ingresos i WHERE date(i.registrado_en,'-5 hours') BETWEEN ? AND ?) GROUP BY hora ORDER BY ventas DESC LIMIT 8").bind(start,end,start,end).all(),
       env.DB.prepare("SELECT COUNT(*) AS cierres,COALESCE(SUM(CASE WHEN diferencia_efectivo<0 THEN 1 ELSE 0 END),0) AS faltantes,COALESCE(SUM(CASE WHEN diferencia_efectivo>0 THEN 1 ELSE 0 END),0) AS sobrantes,COALESCE(SUM(diferencia_efectivo),0) AS diferencia_efectivo FROM cierres_turno WHERE date(cerrado_en,'-5 hours') BETWEEN ? AND ?").bind(start,end).first(),
+      env.DB.prepare("SELECT origen AS source,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY origen").bind(start,end).all(),
     ]);
     const totals=sales as Record<string,number>|null;const expenseTotal=Number((expenses as {gastos?:number}|null)?.gastos||0);
-    return response({start,end,summary:{...totals,gastos:expenseTotal,utilidad_bruta:Number(totals?.ingresos||0)-Number(totals?.costo||0),utilidad_neta:Number(totals?.ingresos||0)-Number(totals?.costo||0)-expenseTotal},products:products.results,delivered_products:deliveredProducts.results,peak_hours:hours.results,closures:closes});
+    return response({start,end,summary:{...totals,gastos:expenseTotal,utilidad_bruta:Number(totals?.ingresos||0)-Number(totals?.costo||0),utilidad_neta:Number(totals?.ingresos||0)-Number(totals?.costo||0)-expenseTotal},products:products.results,peak_hours:hours.results,closures:closes,sales_by_origin:origins.results});
     } catch (error) {
       console.error("POS report query failed", error);
       return response({message:"No se pudo cargar el reporte de ventas. Revisa los registros del Worker."},500);
     }
   }
-  const [income,states,shift,lowStock] = await Promise.all([
-    env.DB.prepare("SELECT COALESCE(SUM(total),0) AS total,COALESCE(SUM(cash),0) AS efectivo,COALESCE(SUM(transfer),0) AS transferencia FROM (SELECT monto AS total,monto_efectivo AS cash,monto_transferencia AS transfer FROM ingresos WHERE date(registrado_en,'-5 hours')=date('now','-5 hours') UNION ALL SELECT efectivo+transferencia AS total,efectivo AS cash,transferencia AS transfer FROM ventas WHERE estado='CONFIRMADA' AND date(creado_en,'-5 hours')=date('now','-5 hours'))").first(),
+  const [income,expenses,states,shift,lowStock,origins,openShifts] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS tickets,COALESCE(SUM(total),0) AS total,COALESCE(SUM(cash),0) AS efectivo,COALESCE(SUM(transfer),0) AS transferencia FROM (SELECT monto AS total,monto_efectivo AS cash,monto_transferencia AS transfer FROM ingresos WHERE date(registrado_en,'-5 hours')=date('now','-5 hours') UNION ALL SELECT efectivo+transferencia AS total,efectivo,transferencia FROM ventas WHERE estado='CONFIRMADA' AND date(creado_en,'-5 hours')=date('now','-5 hours'))").first(),
+    env.DB.prepare("SELECT COALESCE(SUM(monto),0) AS total,COALESCE(SUM(CASE WHEN metodo_pago='Efectivo' THEN monto ELSE 0 END),0) AS efectivo,COALESCE(SUM(CASE WHEN metodo_pago='Transferencia' THEN monto ELSE 0 END),0) AS transferencia FROM movimientos_caja WHERE tipo='GASTO' AND date(creado_en,'-5 hours')=date('now','-5 hours')").first(),
     env.DB.prepare("SELECT COALESCE(SUM(estado='RECIBIDO'),0) AS recibidos,COALESCE(SUM(estado='TERMINADO'),0) AS terminados,COALESCE(SUM(estado='ENTREGADO'),0) AS entregados,COALESCE(SUM(estado='CANCELADO'),0) AS cancelados FROM pedidos").first(),
-    env.DB.prepare("SELECT id,base_inicial,abierto_en FROM turnos WHERE usuario_id=? AND estado='ABIERTO' LIMIT 1").bind(user.userId).first(),
+    env.DB.prepare("SELECT t.id,t.usuario_id AS owner_id,u.nombre AS owner_name,t.base_inicial,t.abierto_en FROM turnos t JOIN usuarios u ON u.id=t.usuario_id WHERE t.estado='ABIERTO' LIMIT 1").first(),
     env.DB.prepare("SELECT id,nombre AS name,existencia AS quantity,stock_minimo AS minimum,unidad AS unit FROM insumos WHERE activo=1 AND existencia<=stock_minimo ORDER BY existencia-stock_minimo LIMIT 8").all(),
+    env.DB.prepare("SELECT origen AS source,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE date(vendido_en,'-5 hours')=date('now','-5 hours') GROUP BY origen").all(),
+    env.DB.prepare(`SELECT t.id,t.usuario_id AS user_id,u.nombre AS user_name,t.base_inicial,t.abierto_en,
+      COALESCE((SELECT SUM(efectivo) FROM ventas WHERE turno_id=t.id AND estado='CONFIRMADA'),0)+COALESCE((SELECT SUM(monto_efectivo) FROM ingresos WHERE turno_id=t.id),0) AS ventas_efectivo,
+      COALESCE((SELECT SUM(transferencia) FROM ventas WHERE turno_id=t.id AND estado='CONFIRMADA'),0)+COALESCE((SELECT SUM(monto_transferencia) FROM ingresos WHERE turno_id=t.id),0) AS ventas_transferencia,
+      COALESCE((SELECT SUM(monto) FROM movimientos_caja WHERE turno_id=t.id AND tipo='GASTO' AND metodo_pago='Efectivo'),0) AS gastos_efectivo,
+      COALESCE((SELECT SUM(monto) FROM movimientos_caja WHERE turno_id=t.id AND tipo='GASTO' AND metodo_pago='Transferencia'),0) AS gastos_transferencia,
+      COALESCE((SELECT SUM(monto) FROM movimientos_caja WHERE turno_id=t.id AND tipo='APORTE_BASE'),0) AS aportes_base
+      FROM turnos t JOIN usuarios u ON u.id=t.usuario_id WHERE t.estado='ABIERTO' ORDER BY t.abierto_en`).all<Record<string, unknown>>(),
   ]);
-  return response({user:{id:user.userId,name:user.name,role:user.role},income,orders:states,open_shift:shift,alerts:lowStock.results});
+  const salesIncome = income as { tickets: number; total: number; efectivo: number; transferencia: number } | null;
+  const cashExpenses = expenses as { total: number; efectivo: number; transferencia: number } | null;
+  const gross = Number(salesIncome?.total || 0);
+  const expenseTotal = Number(cashExpenses?.total || 0);
+  const netCash = Number(salesIncome?.efectivo || 0) - Number(cashExpenses?.efectivo || 0);
+  const netTransfer = Number(salesIncome?.transferencia || 0) - Number(cashExpenses?.transferencia || 0);
+  const cashSummary = {
+    tickets: Number(salesIncome?.tickets || 0),
+    total: gross,
+    efectivo: Number(salesIncome?.efectivo || 0),
+    transferencia: Number(salesIncome?.transferencia || 0),
+    gastos: expenseTotal,
+    neto: gross - expenseTotal,
+    efectivo_neto: netCash,
+    transferencia_neta: netTransfer,
+  };
+  const activeShift = shift as { id: string; owner_id: string; owner_name: string; base_inicial: number } | null;
+  let shiftCashSummary: Record<string, number> | null = null;
+  if (activeShift) {
+    const [shiftSales, shiftMovements] = await Promise.all([
+      env.DB.prepare("SELECT COALESCE(SUM(cash),0) AS efectivo,COALESCE(SUM(transfer),0) AS transferencia FROM (SELECT efectivo AS cash,transferencia AS transfer FROM ventas WHERE turno_id=? AND estado='CONFIRMADA' UNION ALL SELECT monto_efectivo AS cash,monto_transferencia AS transfer FROM ingresos WHERE turno_id=?)")
+        .bind(activeShift.id, activeShift.id)
+        .first<{ efectivo: number; transferencia: number }>(),
+      env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN tipo='GASTO' AND metodo_pago='Efectivo' THEN monto ELSE 0 END),0) AS gasto_efectivo,COALESCE(SUM(CASE WHEN tipo='GASTO' AND metodo_pago='Transferencia' THEN monto ELSE 0 END),0) AS gasto_transferencia,COALESCE(SUM(CASE WHEN tipo='APORTE_BASE' THEN monto ELSE 0 END),0) AS aportes_base FROM movimientos_caja WHERE turno_id=?")
+        .bind(activeShift.id)
+        .first<{ gasto_efectivo: number; gasto_transferencia: number; aportes_base: number }>(),
+    ]);
+    const shiftSalesTotals = shiftSales as { efectivo: number; transferencia: number } | null;
+    const shiftMovementTotals = shiftMovements as { gasto_efectivo: number; gasto_transferencia: number; aportes_base: number } | null;
+    const base = Number(activeShift.base_inicial || 0);
+    const cashSales = Number(shiftSalesTotals?.efectivo || 0);
+    const transferSales = Number(shiftSalesTotals?.transferencia || 0);
+    const cashExpenses = Number(shiftMovementTotals?.gasto_efectivo || 0);
+    const transferExpenses = Number(shiftMovementTotals?.gasto_transferencia || 0);
+    const baseAdditions = Number(shiftMovementTotals?.aportes_base || 0);
+    shiftCashSummary = {
+      base_inicial: base,
+      ventas_efectivo: cashSales,
+      gastos_efectivo: cashExpenses,
+      aportes_base: baseAdditions,
+      efectivo_esperado: base + cashSales - cashExpenses + baseAdditions,
+      ventas_transferencia: transferSales,
+      gastos_transferencia: transferExpenses,
+      transferencia_neta: transferSales - transferExpenses,
+    };
+  }
+  const sharedOpenShifts = openShifts.results.map((row) => {
+    const base = Number(row.base_inicial || 0);
+    const cashSales = Number(row.ventas_efectivo || 0);
+    const transferSales = Number(row.ventas_transferencia || 0);
+    const cashExpenses = Number(row.gastos_efectivo || 0);
+    const transferExpenses = Number(row.gastos_transferencia || 0);
+    const baseAdditions = Number(row.aportes_base || 0);
+    return {
+      ...row,
+      ventas_total: cashSales + transferSales,
+      efectivo_esperado: base + cashSales - cashExpenses + baseAdditions,
+      transferencia_neta: transferSales - transferExpenses,
+    };
+  });
+  return response({user:{id:user.userId,name:user.name,role:user.role},income:user.role==="ADMIN"?cashSummary:null,orders:states,open_shift:shift,cash_summary:shiftCashSummary,open_shifts:sharedOpenShifts,alerts:lowStock.results,sales_by_origin:user.role==="ADMIN"?origins.results:[]});
 }

@@ -25,6 +25,8 @@ export interface CartItem {
   name: string;
   price: number;
   quantity: number;
+  notes?: string;
+  modifiers?: string[];
 }
 
 export interface Session {

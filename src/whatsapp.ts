@@ -68,3 +68,23 @@ export function sendCategoryList(env: Env, to: string, categories: string[]): Pr
     },
   });
 }
+
+export function sendCartActionList(env: Env, to: string, body: string): Promise<void> {
+  const rows = [
+    { id: "MORE", title: "1. Agregar otro", description: "Añadir otro producto al pedido" },
+    { id: "CHECKOUT", title: "2. Continuar", description: "Seguir con los datos del pedido" },
+    { id: "CHANGE_ORDER", title: "3. Cambiar", description: "Borrar la selección y elegir de nuevo" },
+    { id: "HUMAN", title: "Hablar con encargado", description: "Solicitar atención de una persona" },
+  ];
+  return send(env, to, {
+    type: "interactive",
+    interactive: {
+      type: "list",
+      body: { text: body },
+      action: {
+        button: "Ver opciones",
+        sections: [{ title: "Pedido", rows }],
+      },
+    },
+  });
+}

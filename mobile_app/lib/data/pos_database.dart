@@ -177,6 +177,75 @@ class PosDatabase extends _$PosDatabase {
     });
   }
 
+  Future<List<ProductRecipe>> recipeForProduct(String productId) => (select(
+    productRecipes,
+  )..where((row) => row.productId.equals(productId))).get();
+
+  Future<List<Map<String, Object?>>> recipeOverview() async {
+    final products =
+        await (select(cachedProducts)
+              ..where((product) => product.active)
+              ..orderBy([
+                (product) => OrderingTerm.asc(product.category),
+                (product) => OrderingTerm.asc(product.name),
+              ]))
+            .get();
+    final recipes = await select(productRecipes).get();
+    final ingredients = await select(cachedIngredients).get();
+    final productsById = {
+      for (final product in products) product.productId: product,
+    };
+    final ingredientsById = {
+      for (final item in ingredients) item.ingredientId: item,
+    };
+    final grouped = <String, List<Map<String, Object?>>>{};
+    for (final recipe in recipes) {
+      final product = productsById[recipe.productId];
+      final ingredient = ingredientsById[recipe.ingredientId];
+      if (product == null || ingredient == null) continue;
+      grouped.putIfAbsent(recipe.productId, () => []).add({
+        'name': ingredient.name,
+        'unit': ingredient.unit,
+        'quantity': recipe.quantity,
+      });
+    }
+    return grouped.entries.map((entry) {
+      final product = productsById[entry.key]!;
+      return <String, Object?>{
+        'product_id': product.productId,
+        'name': product.name,
+        'category': product.category,
+        'ingredients': entry.value,
+      };
+    }).toList();
+  }
+
+  Future<void> replaceCachedRecipe(
+    String productId,
+    List<Map<String, Object?>> ingredients,
+  ) async {
+    await transaction(() async {
+      await (delete(
+        productRecipes,
+      )..where((row) => row.productId.equals(productId))).go();
+      for (final row in ingredients) {
+        final ingredientId = row['ingredient_id'].toString();
+        final ingredient =
+            await (select(cachedIngredients)
+                  ..where((item) => item.ingredientId.equals(ingredientId)))
+                .getSingleOrNull();
+        await into(productRecipes).insert(
+          ProductRecipesCompanion.insert(
+            productId: productId,
+            ingredientId: ingredientId,
+            quantity: (row['quantity'] as num).toDouble(),
+            unitCost: ingredient?.unitCost ?? 0,
+          ),
+        );
+      }
+    });
+  }
+
   Stream<List<CachedProduct>> watchCatalog() =>
       (select(cachedProducts)..where((product) => product.active)).watch();
 
@@ -206,19 +275,46 @@ class PosDatabase extends _$PosDatabase {
     cachedProducts,
   )..where((product) => product.productId.equals(id))).getSingleOrNull();
 
+  Future<List<CachedIngredient>> allCachedIngredients() => (select(
+    cachedIngredients,
+  )..orderBy([(ingredient) => OrderingTerm.asc(ingredient.name)])).get();
+
   Future<LocalShift?> getOpenShift() async {
-    final current = await (select(
-      localSettings,
-    )..where((setting) => setting.key.equals('user_id'))).getSingleOrNull();
-    if (current == null) return null;
     return (select(localShifts)
           ..where(
-            (shift) =>
-                shift.state.equals('ABIERTO') &
-                shift.userId.equals(current.value),
+            (shift) => shift.state.equals('ABIERTO'),
           )
+          ..orderBy([(shift) => OrderingTerm.desc(shift.openedAt)])
           ..limit(1))
         .getSingleOrNull();
+  }
+
+  Future<void> cacheSharedShift(Map<String, dynamic>? remoteShift) async {
+    await transaction(() async {
+      await (update(localShifts)
+            ..where((shift) => shift.state.equals('ABIERTO')))
+          .write(const LocalShiftsCompanion(state: Value('CERRADO')));
+      if (remoteShift == null) return;
+      final shiftId = remoteShift['id']?.toString();
+      final ownerId = remoteShift['owner_id']?.toString();
+      final openingCash = int.tryParse(
+        remoteShift['base_inicial']?.toString() ?? '',
+      );
+      if (shiftId == null || ownerId == null || openingCash == null) return;
+      final openedAt = DateTime.tryParse(
+            remoteShift['abierto_en']?.toString() ?? '',
+          ) ??
+          DateTime.now().toUtc();
+      await into(localShifts).insertOnConflictUpdate(
+        LocalShiftsCompanion(
+          shiftId: Value(shiftId),
+          userId: Value(ownerId),
+          openingCash: Value(openingCash),
+          openedAt: Value(openedAt.toUtc()),
+          state: const Value('ABIERTO'),
+        ),
+      );
+    });
   }
 
   Future<void> saveShift({
@@ -235,6 +331,58 @@ class PosDatabase extends _$PosDatabase {
         openedAt: openedAt.toUtc(),
       ),
     );
+  }
+
+  Future<void> remapShift({
+    required String localId,
+    required String serverId,
+    required int openingCash,
+  }) async {
+    await transaction(() async {
+      if (localId != serverId) {
+        final target = await (select(
+          localShifts,
+        )..where((shift) => shift.shiftId.equals(serverId))).getSingleOrNull();
+        if (target == null) {
+          await (update(
+            localShifts,
+          )..where((shift) => shift.shiftId.equals(localId))).write(
+            LocalShiftsCompanion(
+              shiftId: Value(serverId),
+              openingCash: Value(openingCash),
+            ),
+          );
+        } else {
+          await (delete(
+            localShifts,
+          )..where((shift) => shift.shiftId.equals(localId))).go();
+          if (target.state == 'ABIERTO') {
+            await (update(localShifts)
+                  ..where((shift) => shift.shiftId.equals(serverId)))
+                .write(LocalShiftsCompanion(openingCash: Value(openingCash)));
+          }
+        }
+        final pending = await pendingEvents(limit: 1000);
+        for (final event in pending) {
+          final payload = jsonDecode(event.payloadJson);
+          if (payload is Map<String, dynamic> &&
+              payload['shift_id'] == localId) {
+            payload['shift_id'] = serverId;
+            await (update(
+              syncOutbox,
+            )..where((row) => row.clientUuid.equals(event.clientUuid))).write(
+              SyncOutboxCompanion(
+                payloadJson: Value(jsonEncode(payload)),
+                lastError: const Value(null),
+              ),
+            );
+          }
+        }
+      }
+      await (update(localShifts)
+            ..where((shift) => shift.shiftId.equals(serverId)))
+          .write(LocalShiftsCompanion(openingCash: Value(openingCash)));
+    });
   }
 
   Future<void> closeShiftLocal(String id) =>
@@ -310,6 +458,66 @@ class PosDatabase extends _$PosDatabase {
     );
   }
 
+  Future<String> recordManualSale({
+    required String shiftId,
+    required int amount,
+    required int cash,
+    required int transfer,
+    required String source,
+    required String modality,
+  }) async {
+    final uuid = const Uuid().v4();
+    if (amount < 1 || cash < 0 || transfer < 0 || cash + transfer != amount) {
+      throw StateError('Revisa el monto y la forma de pago.');
+    }
+    if (!['LOCAL', 'WHATSAPP'].contains(source) ||
+        !['LOCAL', 'DOMICILIO'].contains(modality)) {
+      throw StateError('Selecciona el origen y si fue domicilio.');
+    }
+    await transaction(() async {
+      final shift =
+          await (select(localShifts)..where(
+                (row) =>
+                    row.shiftId.equals(shiftId) & row.state.equals('ABIERTO'),
+              ))
+              .getSingleOrNull();
+      if (shift == null)
+        throw StateError('Abre caja antes de registrar ventas.');
+      await into(cachedSales).insertOnConflictUpdate(
+        CachedSalesCompanion.insert(
+          sourceId: uuid,
+          customerName: 'Venta manual',
+          productsJson: '[]',
+          total: amount,
+          paymentMethod: cash > 0 && transfer > 0
+              ? 'Mixto'
+              : cash > 0
+              ? 'Efectivo'
+              : 'Transferencia',
+          modality: Value(modality),
+          address: const Value(''),
+          createdAt: DateTime.now().toUtc(),
+        ),
+      );
+      await into(syncOutbox).insert(
+        SyncOutboxCompanion.insert(
+          clientUuid: uuid,
+          eventType: 'manual_sale',
+          payloadJson: jsonEncode({
+            'shift_id': shiftId,
+            'amount': amount,
+            'cash': cash,
+            'transfer': transfer,
+            'source': source,
+            'modality': modality,
+          }),
+          createdAt: DateTime.now().toUtc(),
+        ),
+      );
+    });
+    return uuid;
+  }
+
   Future<String> recordSale({
     required String shiftId,
     required List<Map<String, Object?>> items,
@@ -317,6 +525,7 @@ class PosDatabase extends _$PosDatabase {
     required int transfer,
     required int deliveryFee,
     required String modality,
+    required String source,
     required String customer,
     required String address,
     required String note,
@@ -346,13 +555,15 @@ class PosDatabase extends _$PosDatabase {
         final selected = (item['modifier_ids'] as List? ?? const [])
             .map((v) => v.toString())
             .toSet();
-        final extra = modifiers
+        final selectedModifierRows = modifiers
             .whereType<Map<String, dynamic>>()
             .where((m) => selected.contains(m['id']))
-            .fold<int>(0, (s, m) => s + (m['price'] as num? ?? 0).round());
-        final modifierNames = modifiers
-            .whereType<Map<String, dynamic>>()
-            .where((m) => selected.contains(m['id']))
+            .toList();
+        final extra = selectedModifierRows.fold<int>(
+          0,
+          (sum, modifier) => sum + (modifier['price'] as num? ?? 0).round(),
+        );
+        final modifierNames = selectedModifierRows
             .map((m) => m['name'].toString())
             .toList();
         final recipe = (select(
@@ -371,17 +582,85 @@ class PosDatabase extends _$PosDatabase {
             'unit_cost': row.unitCost,
           });
         }
-        subtotal += (product.price + extra) * quantity;
+        final modifierConsumption = <Map<String, Object?>>[];
+        for (final modifier in selectedModifierRows) {
+          final modifierIngredients = modifier['ingredients'];
+          if (modifierIngredients is! List) continue;
+          for (final rawIngredient in modifierIngredients) {
+            if (rawIngredient is! Map) continue;
+            final ingredientId = rawIngredient['ingredient_id']?.toString();
+            final amount = (rawIngredient['quantity'] as num?)?.toDouble();
+            final unitCost =
+                (rawIngredient['unit_cost'] as num?)?.toDouble() ?? 0;
+            if (ingredientId == null || amount == null || amount <= 0) {
+              throw StateError('La receta de una adición no es válida.');
+            }
+            final needed = amount * quantity;
+            stock[ingredientId] = (stock[ingredientId] ?? 0) + needed;
+            lineCost += needed * unitCost;
+            modifierConsumption.add({
+              'ingredient_id': ingredientId,
+              'quantity': amount,
+              'unit_cost': unitCost,
+            });
+          }
+        }
+        final additions = (item['inventory_additions'] as List? ?? const [])
+            .whereType<Map>()
+            .toList();
+        var additionPrice = 0;
+        for (final addition in additions) {
+          final ingredientId = addition['ingredient_id']?.toString();
+          final additionQuantity = (addition['quantity'] as num?)?.toDouble();
+          final finalPrice = (addition['final_price'] as num?)?.toInt();
+          if (ingredientId == null ||
+              additionQuantity == null ||
+              additionQuantity <= 0 ||
+              finalPrice == null ||
+              finalPrice < 0) {
+            throw StateError('La adición seleccionada no es válida.');
+          }
+          final ingredient =
+              await (select(cachedIngredients)
+                    ..where((row) => row.ingredientId.equals(ingredientId)))
+                  .getSingleOrNull();
+          if (ingredient == null) {
+            throw StateError('La adición ya no existe en el inventario.');
+          }
+          if (additionQuantity > ingredient.quantity ||
+              (ingredient.unit == 'UNIDAD' && additionQuantity % 1 != 0)) {
+            throw StateError(
+              'La cantidad de adición supera la existencia o no es válida.',
+            );
+          }
+          final needed = additionQuantity * quantity;
+          stock[ingredientId] = (stock[ingredientId] ?? 0) + needed;
+          lineCost += needed * ingredient.unitCost;
+          additionPrice = finalPrice;
+          modifierNames.add(
+            '${additionQuantity} ${ingredient.unit} ${ingredient.name}',
+          );
+          modifierConsumption.add({
+            'ingredient_id': ingredientId,
+            'quantity': additionQuantity,
+            'unit_cost': ingredient.unitCost,
+          });
+        }
+        final totalUnitPrice = additions.isEmpty
+            ? product.price + extra
+            : additionPrice;
+        subtotal += totalUnitPrice * quantity;
         snapshots.add({
           ...item,
           'name': product.name,
           'category': product.category,
           'quantity': quantity,
-          'price': product.price + extra,
+          'price': totalUnitPrice,
           'modifiers': modifierNames,
           'unit_price': product.price,
-          'modifier_price_snapshot': extra,
+          'modifier_price_snapshot': totalUnitPrice - product.price,
           'recipe_snapshot': recipeSnapshot,
+          'modifier_recipe_snapshot': modifierConsumption,
           'cost_snapshot': lineCost / quantity,
         });
         localProducts.add({
@@ -389,7 +668,7 @@ class PosDatabase extends _$PosDatabase {
           'name': product.name,
           'category': product.category,
           'quantity': quantity,
-          'price': product.price + extra,
+          'price': totalUnitPrice,
           'modifiers': modifierNames,
         });
       }
@@ -420,6 +699,7 @@ class PosDatabase extends _$PosDatabase {
         'transfer': transfer,
         'delivery_fee': deliveryFee,
         'modality': modality,
+        'source': source,
         'customer': customer,
         'address': address,
         'note': note,
@@ -463,6 +743,19 @@ class PosDatabase extends _$PosDatabase {
     await transaction(() async {
       final ingredientId = payload['ingredient_id'].toString();
       final quantity = (payload['quantity'] as num).toDouble();
+      if (type == 'inventory_purchase' && payload['register_cash'] == true) {
+        final shiftId = payload['shift_id']?.toString() ?? '';
+        final method = payload['payment_method']?.toString() ?? '';
+        final shift =
+            await (select(localShifts)..where(
+                  (row) =>
+                      row.shiftId.equals(shiftId) & row.state.equals('ABIERTO'),
+                ))
+                .getSingleOrNull();
+        if (shift == null || !['Efectivo', 'Transferencia'].contains(method)) {
+          throw StateError('Abre una caja y selecciona el medio de pago.');
+        }
+      }
       final current =
           await (select(cachedIngredients)
                 ..where((row) => row.ingredientId.equals(ingredientId)))

@@ -204,6 +204,20 @@ class ApiClient {
     for (final item in (data['results'] as List<dynamic>? ?? const [])) {
       if (item is Map<String, dynamic> && item['client_uuid'] is String) {
         results[item['client_uuid'] as String] = item;
+        final localShiftId = item['local_shift_id']?.toString();
+        final serverShiftId = item['shift_id']?.toString();
+        final openingCash = int.tryParse(
+          item['opening_cash']?.toString() ?? '',
+        );
+        if (localShiftId != null &&
+            serverShiftId != null &&
+            openingCash != null) {
+          await database.remapShift(
+            localId: localShiftId,
+            serverId: serverShiftId,
+            openingCash: openingCash,
+          );
+        }
       }
     }
     await database.markSynced(accepted, results: results);
