@@ -249,6 +249,12 @@ class PosDatabase extends _$PosDatabase {
   Stream<List<CachedProduct>> watchCatalog() =>
       (select(cachedProducts)..where((product) => product.active)).watch();
 
+  Future<void> removeProductFromLocalCatalog(String productId) async {
+    await (update(cachedProducts)
+          ..where((product) => product.productId.equals(productId)))
+        .write(const CachedProductsCompanion(active: Value(false)));
+  }
+
   Future<void> cacheIngredients(List<Map<String, dynamic>> items) async {
     await transaction(() async {
       await delete(cachedIngredients).go();
@@ -279,6 +285,112 @@ class PosDatabase extends _$PosDatabase {
     cachedIngredients,
   )..orderBy([(ingredient) => OrderingTerm.asc(ingredient.name)])).get();
 
+  Future<void> saveLocalJson(String key, Object value) async {
+    await into(localSettings).insertOnConflictUpdate(
+      LocalSettingsCompanion.insert(key: key, value: jsonEncode(value)),
+    );
+  }
+
+  Future<Map<String, dynamic>?> readLocalJson(String key) async {
+    final row = await (select(localSettings)
+          ..where((setting) => setting.key.equals(key)))
+        .getSingleOrNull();
+    if (row == null) return null;
+    try {
+      final value = jsonDecode(row.value);
+      return value is Map<String, dynamic> ? value : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Future<Set<String>> deletedSaleReferences() async {
+    final rows = await select(localSettings).get();
+    return rows
+        .where((row) => row.key.startsWith('deleted_sale_'))
+        .map((row) => row.key.substring('deleted_sale_'.length))
+        .toSet();
+  }
+
+  Future<void> deleteSale(String reference) async {
+    await transaction(() async {
+      final alreadyDeleted = await (select(localSettings)
+            ..where((row) => row.key.equals('deleted_sale_$reference')))
+          .getSingleOrNull();
+      if (alreadyDeleted != null) return;
+      final event = await (select(syncOutbox)
+            ..where((row) => row.clientUuid.equals(reference)))
+          .getSingleOrNull();
+
+      if (event?.eventType == 'sale') {
+        try {
+          final payload = jsonDecode(event!.payloadJson) as Map<String, dynamic>;
+          final restored = <String, double>{};
+          final recordedConsumption = payload['stock_deducted'];
+          if (recordedConsumption is Map) {
+            for (final entry in recordedConsumption.entries) {
+              final amount = (entry.value as num?)?.toDouble() ?? 0;
+              if (amount > 0) restored[entry.key.toString()] = amount;
+            }
+          } else {
+            // Older local sales were only accepted when the complete recipe
+            // had enough stock, so their recipe snapshots are safe to restore.
+            for (final rawItem in (payload['items'] as List? ?? const [])) {
+              if (rawItem is! Map) continue;
+              final item = Map<String, dynamic>.from(rawItem);
+              final quantity = (item['quantity'] as num?)?.toDouble() ?? 0;
+              for (final key in ['recipe_snapshot', 'modifier_recipe_snapshot']) {
+                for (final rawIngredient in (item[key] as List? ?? const [])) {
+                  if (rawIngredient is! Map) continue;
+                  final ingredient = Map<String, dynamic>.from(rawIngredient);
+                  final id = ingredient['ingredient_id']?.toString();
+                  final amount = (ingredient['quantity'] as num?)?.toDouble();
+                  if (id != null && amount != null && amount > 0) {
+                    restored[id] = (restored[id] ?? 0) + amount * quantity;
+                  }
+                }
+              }
+            }
+          }
+          for (final entry in restored.entries) {
+            final current = await (select(cachedIngredients)
+                  ..where((row) => row.ingredientId.equals(entry.key)))
+                .getSingleOrNull();
+            if (current != null) {
+              await (update(cachedIngredients)
+                    ..where((row) => row.ingredientId.equals(entry.key)))
+                  .write(CachedIngredientsCompanion(
+                    quantity: Value(current.quantity + entry.value),
+                  ));
+            }
+          }
+        } on FormatException {
+          // The server will still restore inventory for an already synced sale.
+        }
+      }
+
+      // Keep any sale event already in flight. The outbox orders this deletion
+      // after it, so a concurrent sync cannot accidentally resurrect the sale.
+      await into(syncOutbox).insertOnConflictUpdate(
+        SyncOutboxCompanion.insert(
+          clientUuid: const Uuid().v4(),
+          eventType: 'sale_delete',
+          payloadJson: jsonEncode({'reference': reference}),
+          createdAt: DateTime.now().toUtc(),
+        ),
+      );
+
+      await into(localSettings).insertOnConflictUpdate(
+        LocalSettingsCompanion.insert(
+          key: 'deleted_sale_$reference',
+          value: jsonEncode(true),
+        ),
+      );
+      await (delete(cachedSales)..where((row) => row.sourceId.equals(reference)))
+          .go();
+    });
+  }
+
   Future<LocalShift?> getOpenShift() async {
     return (select(localShifts)
           ..where(
@@ -299,8 +411,9 @@ class PosDatabase extends _$PosDatabase {
       final ownerId = remoteShift['owner_id']?.toString();
       final openingCash = int.tryParse(
         remoteShift['base_inicial']?.toString() ?? '',
-      );
-      if (shiftId == null || ownerId == null || openingCash == null) return;
+          ) ??
+          0;
+      if (shiftId == null || ownerId == null) return;
       final openedAt = DateTime.tryParse(
             remoteShift['abierto_en']?.toString() ?? '',
           ) ??
@@ -442,6 +555,10 @@ class PosDatabase extends _$PosDatabase {
   Stream<List<CachedOrder>> watchOrders() => (select(
     cachedOrders,
   )..orderBy([(order) => OrderingTerm.desc(order.createdAt)])).watch();
+
+  Future<CachedOrder?> cachedOrder(int id) => (select(
+    cachedOrders,
+  )..where((order) => order.orderId.equals(id))).getSingleOrNull();
 
   Stream<List<CachedSale>> watchSales() => (select(
     cachedSales,
@@ -627,10 +744,9 @@ class PosDatabase extends _$PosDatabase {
           if (ingredient == null) {
             throw StateError('La adición ya no existe en el inventario.');
           }
-          if (additionQuantity > ingredient.quantity ||
-              (ingredient.unit == 'UNIDAD' && additionQuantity % 1 != 0)) {
+          if (ingredient.unit == 'UNIDAD' && additionQuantity % 1 != 0) {
             throw StateError(
-              'La cantidad de adición supera la existencia o no es válida.',
+              'La cantidad de adición no es válida.',
             );
           }
           final needed = additionQuantity * quantity;
@@ -675,20 +791,24 @@ class PosDatabase extends _$PosDatabase {
       final total = subtotal + deliveryFee;
       if (cash + transfer != total)
         throw StateError('El pago no coincide con el total.');
+      final stockDeducted = <String, double>{};
       for (final entry in stock.entries) {
         final ingredient =
             await (select(cachedIngredients)
                   ..where((row) => row.ingredientId.equals(entry.key)))
                 .getSingleOrNull();
-        if (ingredient == null || ingredient.quantity < entry.value)
-          throw StateError(
-            'No hay suficiente ${ingredient?.name ?? 'inventario'}.',
-          );
+        if (ingredient == null) {
+          throw StateError('No se encontró el insumo de la receta.');
+        }
+        final available = ingredient.quantity > 0 ? ingredient.quantity : 0.0;
+        final actuallyDeducted = available < entry.value ? available : entry.value;
+        if (actuallyDeducted <= 0) continue;
+        stockDeducted[entry.key] = actuallyDeducted;
         await (update(
           cachedIngredients,
         )..where((row) => row.ingredientId.equals(entry.key))).write(
           CachedIngredientsCompanion(
-            quantity: Value(ingredient.quantity - entry.value),
+            quantity: Value(available - actuallyDeducted),
           ),
         );
       }
@@ -703,6 +823,7 @@ class PosDatabase extends _$PosDatabase {
         'customer': customer,
         'address': address,
         'note': note,
+        'stock_deducted': stockDeducted,
       };
       final createdAt = DateTime.now().toUtc();
       await into(cachedSales).insertOnConflictUpdate(
@@ -770,7 +891,12 @@ class PosDatabase extends _$PosDatabase {
           : type == 'inventory_loss'
           ? -quantity.abs()
           : quantity;
-      final updated = current.quantity + delta;
+      // A purchase never pays down sales that were recorded while stock was
+      // unavailable. Clamp legacy negative local balances before adding it.
+      final stockBefore = purchase && current.quantity < 0
+          ? 0.0
+          : current.quantity;
+      final updated = stockBefore + delta;
       if (updated < 0)
         throw StateError('El ajuste excede el stock local disponible.');
       var unitCost = current.unitCost;
@@ -780,9 +906,10 @@ class PosDatabase extends _$PosDatabase {
           throw StateError(
             'El costo total de la compra debe ser mayor a cero.',
           );
-        unitCost =
-            (current.quantity * current.unitCost + total) /
-            (current.quantity + delta);
+        if (updated > 0) {
+          unitCost =
+              (stockBefore * current.unitCost + total) / updated;
+        }
       }
       await (update(
         cachedIngredients,
@@ -827,15 +954,17 @@ class PosDatabase extends _$PosDatabase {
               await (select(cachedIngredients)
                     ..where((row) => row.ingredientId.equals(ingredientId)))
                   .getSingleOrNull();
-          if (ingredient == null || ingredient.quantity < needed)
-            throw StateError(
-              'No hay suficiente inventario para terminar este pedido.',
-            );
+          if (ingredient == null) {
+            throw StateError('No se encontró un insumo de la receta.');
+          }
+          final available = ingredient.quantity > 0 ? ingredient.quantity : 0.0;
+          final actuallyDeducted = available < needed ? available : needed;
+          if (actuallyDeducted <= 0) continue;
           await (update(
             cachedIngredients,
           )..where((row) => row.ingredientId.equals(ingredientId))).write(
             CachedIngredientsCompanion(
-              quantity: Value(ingredient.quantity - needed),
+              quantity: Value(available - actuallyDeducted),
             ),
           );
         }
@@ -887,15 +1016,17 @@ class PosDatabase extends _$PosDatabase {
               await (select(cachedIngredients)
                     ..where((row) => row.ingredientId.equals(ingredientId)))
                   .getSingleOrNull();
-          if (ingredient == null || ingredient.quantity < needed)
-            throw StateError(
-              'No hay inventario suficiente para entregar el pedido.',
-            );
+          if (ingredient == null) {
+            throw StateError('No se encontró un insumo de la receta.');
+          }
+          final available = ingredient.quantity > 0 ? ingredient.quantity : 0.0;
+          final actuallyDeducted = available < needed ? available : needed;
+          if (actuallyDeducted <= 0) continue;
           await (update(
             cachedIngredients,
           )..where((row) => row.ingredientId.equals(ingredientId))).write(
             CachedIngredientsCompanion(
-              quantity: Value(ingredient.quantity - needed),
+              quantity: Value(available - actuallyDeducted),
             ),
           );
         }
@@ -978,6 +1109,19 @@ class PosDatabase extends _$PosDatabase {
     return (select(syncOutbox)
           ..where((event) => event.syncedAt.isNull())
           ..orderBy([(event) => OrderingTerm.asc(event.createdAt)])
+          ..limit(limit))
+        .get();
+  }
+
+  Future<List<SyncOutboxData>> localSaleEvents({int limit = 1000}) {
+    return (select(syncOutbox)
+          ..where((event) => event.eventType.isIn(const [
+            'sale',
+            'manual_sale',
+            'local_delivered',
+            'whatsapp_delivered',
+          ]))
+          ..orderBy([(event) => OrderingTerm.desc(event.createdAt)])
           ..limit(limit))
         .get();
   }

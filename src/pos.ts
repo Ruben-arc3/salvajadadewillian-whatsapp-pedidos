@@ -152,6 +152,9 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
   const id = event.client_uuid;
   const p = event.payload || {};
   if (!uuid(id)) throw new Error("client_uuid inválido.");
+  if (user.role === "CAJERO" && !["sale", "manual_sale", "sale_delete", "inventory_purchase", "inventory_loss", "inventory_adjustment"].includes(event.type)) {
+    throw new Error("El rol CAJERO solo puede registrar ventas, gestionar inventario y eliminar ventas del historial.");
+  }
   const priorResult = await previousSyncResult(env, id);
   if (priorResult) return { ...priorResult, client_uuid: id, duplicate: true };
 
@@ -268,13 +271,12 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
       const statements: D1PreparedStatement[] = [];
       for (const ingredient of order.insumos_consumidos?[]:recipe) {
         if (!ingredient.ingredient_id || !Number.isFinite(ingredient.quantity) || ingredient.quantity <= 0) throw new Error("Receta histórica inválida.");
-        const current = await env.DB.prepare("SELECT existencia FROM insumos WHERE id=? AND activo=1").bind(ingredient.ingredient_id).first<{existencia:number}>();
-        if (!current || Number(current.existencia) < ingredient.quantity) throw new Error("No hay existencias para entregar este pedido. Registra el ajuste o compra primero.");
-        const movementId = id + "-wa-" + ingredient.ingredient_id;
+        const current = await env.DB.prepare("SELECT id FROM insumos WHERE id=? AND activo=1").bind(ingredient.ingredient_id).first();
+        if (!current) throw new Error("Uno de los insumos de la receta ya no está activo.");
         statements.push(
-          env.DB.prepare("UPDATE insumos SET existencia=existencia-?,actualizado_en=CURRENT_TIMESTAMP WHERE id=? AND existencia>=?").bind(ingredient.quantity,ingredient.ingredient_id,ingredient.quantity),
-          env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo,referencia) VALUES (?,?,?,?,'VENTA',?,?,?,?)")
-            .bind(movementId,ingredient.ingredient_id,user.userId,shiftId,-ingredient.quantity,ingredient.unit_cost,"Consumo por pedido WhatsApp #"+orderId,String(orderId)),
+          env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo,referencia) SELECT ?,?,?,?,'VENTA',-MIN(?,existencia),?,?,? FROM insumos WHERE id=? AND existencia>0")
+            .bind(id+"-wa-"+ingredient.ingredient_id,ingredient.ingredient_id,user.userId,shiftId,ingredient.quantity,ingredient.unit_cost,"Consumo por pedido WhatsApp #"+orderId,String(orderId),ingredient.ingredient_id),
+          env.DB.prepare("UPDATE insumos SET existencia=MAX(0,existencia-?),actualizado_en=CURRENT_TIMESTAMP WHERE id=?").bind(ingredient.quantity,ingredient.ingredient_id),
         );
       }
       statements.push(
@@ -321,10 +323,10 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const statements:D1PreparedStatement[]=[];
     for(const ingredient of recipe){
       if(!ingredient.ingredient_id||!Number.isFinite(ingredient.quantity)||ingredient.quantity<=0)throw new Error('Receta del pedido inválida.');
-      const current=await env.DB.prepare("SELECT existencia FROM insumos WHERE id=? AND activo=1").bind(ingredient.ingredient_id).first<{existencia:number}>();
-      if(!current||Number(current.existencia)<ingredient.quantity)throw new Error('No hay inventario suficiente para marcar como terminado.');
-      statements.push(env.DB.prepare("UPDATE insumos SET existencia=existencia-?,actualizado_en=CURRENT_TIMESTAMP WHERE id=? AND existencia>=?").bind(ingredient.quantity,ingredient.ingredient_id,ingredient.quantity));
-      statements.push(env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo,referencia) VALUES (?,?,?,?,'VENTA',?,?,?,?)").bind(id+'-wa-'+ingredient.ingredient_id,ingredient.ingredient_id,user.userId,shiftId,-ingredient.quantity,ingredient.unit_cost,'Preparación pedido WhatsApp #'+orderId,String(orderId)));
+      const current=await env.DB.prepare("SELECT id FROM insumos WHERE id=? AND activo=1").bind(ingredient.ingredient_id).first();
+      if(!current)throw new Error('Uno de los insumos de la receta ya no está activo.');
+      statements.push(env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo,referencia) SELECT ?,?,?,?,'VENTA',-MIN(?,existencia),?,?,? FROM insumos WHERE id=? AND existencia>0").bind(id+'-wa-'+ingredient.ingredient_id,ingredient.ingredient_id,user.userId,shiftId,ingredient.quantity,ingredient.unit_cost,'Preparación pedido WhatsApp #'+orderId,String(orderId),ingredient.ingredient_id));
+      statements.push(env.DB.prepare("UPDATE insumos SET existencia=MAX(0,existencia-?),actualizado_en=CURRENT_TIMESTAMP WHERE id=?").bind(ingredient.quantity,ingredient.ingredient_id));
     }
     statements.push(env.DB.prepare("UPDATE pedidos SET estado=?,insumos_consumidos=CASE WHEN ?='TERMINADO' AND receta_snapshot_json<>'[]' THEN 1 ELSE insumos_consumidos END WHERE id=? AND estado=?").bind(next,next,orderId,order.estado));
     if(next==='CANCELADO'&&order.estado==='TERMINADO'&&order.insumos_consumidos){
@@ -341,7 +343,6 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
   }
 
   if (["inventory_purchase","inventory_loss","inventory_adjustment"].includes(event.type)) {
-    if (user.role !== "ADMIN") throw new Error("Solo ADMIN puede cambiar existencias.");
     const itemId = text(p.ingredient_id);
     const quantity = Number(p.quantity);
     const reason = text(p.reason);
@@ -350,10 +351,11 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
     const shiftId = text(p.shift_id);
     const paymentMethod = text(p.payment_method);
     const kind = event.type === "inventory_purchase" ? "COMPRA" : event.type === "inventory_loss" ? (text(p.loss_type) === "CONSUMO_INTERNO" ? "CONSUMO_INTERNO" : "MERMA") : "AJUSTE";
+    const movementReason = reason || (kind === "COMPRA" ? "Compra de inventario" : "");
     const item = await env.DB.prepare("SELECT nombre,existencia,costo_unitario FROM insumos WHERE id=? AND activo=1")
       .bind(itemId).first<Ingredient>();
-    if (!item || !Number.isFinite(quantity) || quantity === 0 || !reason || !Number.isFinite(totalCost) || totalCost < 0 || (kind === "COMPRA" && (!Number.isSafeInteger(totalCost) || totalCost < 1))) {
-      throw new Error("Insumo, cantidad, costo y motivo requeridos.");
+    if (!item || !Number.isFinite(quantity) || quantity === 0 || (kind !== "COMPRA" && !reason) || !Number.isFinite(totalCost) || totalCost < 0 || (kind === "COMPRA" && (!Number.isSafeInteger(totalCost) || totalCost < 1))) {
+      throw new Error(kind === "COMPRA" ? "Insumo, cantidad y costo válidos requeridos." : "Insumo, cantidad, costo y motivo requeridos.");
     }
     if (kind === "COMPRA" && registerCash && (!shiftId || !["Efectivo","Transferencia"].includes(paymentMethod) || !(await openShift(env,shiftId)))) {
       throw new Error("Para cargar el pago a caja, abre el turno y selecciona efectivo o transferencia.");
@@ -366,19 +368,19 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
       ? ((Number(item.existencia)*Number(item.costo_unitario))+totalCost)/(Number(item.existencia)+delta)
       : Number(item.costo_unitario);
     const statements = [
-      env.DB.prepare("UPDATE insumos SET existencia=existencia+?,costo_unitario=CASE WHEN ?='COMPRA' AND existencia+?>0 THEN ((existencia*costo_unitario)+?)/(existencia+?) ELSE costo_unitario END,actualizado_en=CURRENT_TIMESTAMP WHERE id=?")
-        .bind(delta,kind,delta,totalCost,delta,itemId),
+      env.DB.prepare("UPDATE insumos SET existencia=existencia+?,costo_unitario=?,actualizado_en=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(delta,newCost,itemId),
       env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo,referencia) VALUES (?,?,?,?,?,?,?,?,?)")
-        .bind(id,itemId,user.userId,registerCash ? shiftId : null,kind,delta,unitCost,reason,text(p.reference)||null),
-      audit(env,id,user,kind,"INSUMO",itemId,reason,{ quantity:delta, unit_cost:unitCost, reference:p.reference||null, cash_registered:registerCash, shift_id:registerCash?shiftId:null, payment_method:registerCash?paymentMethod:null }),
+        .bind(id,itemId,user.userId,registerCash ? shiftId : null,kind,delta,unitCost,movementReason,text(p.reference)||null),
+      audit(env,id,user,kind,"INSUMO",itemId,movementReason,{ quantity:delta, unit_cost:unitCost, reference:p.reference||null, cash_registered:registerCash, shift_id:registerCash?shiftId:null, payment_method:registerCash?paymentMethod:null }),
     ];
     if (kind === "COMPRA" && registerCash) statements.push(
       env.DB.prepare("INSERT INTO movimientos_caja (client_uuid,turno_id,usuario_id,tipo,monto,nota,referencia,metodo_pago,es_compra_inventario) VALUES (?,?,?,'GASTO',?,?,?,?,1)")
-        .bind(id,shiftId,user.userId,totalCost,"Compra de inventario · "+item.nombre+" · "+reason,itemId,paymentMethod),
+        .bind(id,shiftId,user.userId,totalCost,"Compra de inventario · "+item.nombre+(reason?" · "+reason:""),itemId,paymentMethod),
     );
     if(kind==='COMPRA' && newCost!==Number(item.costo_unitario)) statements.push(
       env.DB.prepare("INSERT INTO historial_costos (id,insumo_id,costo_anterior,costo_nuevo,usuario_id,motivo) VALUES (?,?,?,?,?,?)")
-        .bind(id+"-cost",itemId,item.costo_unitario,newCost,user.userId,reason),
+        .bind(id+"-cost",itemId,item.costo_unitario,newCost,user.userId,movementReason),
     );
     statements.push(receipt(env,id,user,event.type));
     await env.DB.batch(statements);
@@ -387,7 +389,37 @@ async function processEvent(env: Env, user: Principal, event: SyncEvent): Promis
 
   if (event.type === "sale") return createSale(env,user,event);
   if (event.type === "manual_sale") return createManualSale(env,user,event);
+  if (event.type === "sale_delete") return voidSale(env,user,event);
   throw new Error("Tipo de sincronización no reconocido.");
+}
+
+async function voidSale(env: Env, user: Principal, event: SyncEvent): Promise<Record<string, unknown>> {
+  const reference = text(event.payload.reference);
+  if (!uuid(reference)) throw new Error("La referencia de venta no es válida.");
+  const history = await env.DB.prepare(
+    "SELECT tipo,estado FROM ventas_historial WHERE referencia=?",
+  ).bind(reference).first<{tipo:string;estado:string}>();
+  if (!history || history.tipo !== "VENTA") throw new Error("No se encontró esa venta.");
+  if (history.estado === "ANULADA") {
+    await env.DB.batch([receipt(env,event.client_uuid,user,event.type,{reference,deleted:true,duplicate:true})]);
+    return {client_uuid:event.client_uuid,reference,deleted:true,duplicate:true};
+  }
+  const movements = await env.DB.prepare(
+    "SELECT insumo_id,SUM(ABS(cantidad)) AS cantidad FROM movimientos_inventario WHERE tipo='VENTA' AND client_uuid LIKE ? GROUP BY insumo_id",
+  ).bind(`${reference}:%`).all<{insumo_id:string;cantidad:number}>();
+  const statements = [
+    env.DB.prepare("UPDATE ventas_historial SET estado='ANULADA' WHERE referencia=? AND tipo='VENTA' AND estado='CONFIRMADA'").bind(reference),
+    env.DB.prepare("UPDATE ventas SET estado='CANCELADA' WHERE client_uuid=? AND estado='CONFIRMADA'").bind(reference),
+    ...movements.results.flatMap((movement) => [
+      env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,tipo,cantidad,motivo,referencia) VALUES (?,?,?,'AJUSTE',?,'Reversión por venta eliminada',?) ON CONFLICT(client_uuid) DO NOTHING")
+        .bind(`ANULACION:${reference}:${movement.insumo_id}`,movement.insumo_id,user.userId,movement.cantidad,reference),
+      env.DB.prepare("UPDATE insumos SET existencia=existencia+?,actualizado_en=CURRENT_TIMESTAMP WHERE id=? AND changes()>0").bind(movement.cantidad,movement.insumo_id),
+    ]),
+    audit(env,event.client_uuid,user,"ELIMINAR_VENTA","VENTA",reference,"Venta retirada del historial y revertida",{}),
+    receipt(env,event.client_uuid,user,event.type,{reference,deleted:true}),
+  ];
+  await env.DB.batch(statements);
+  return {client_uuid:event.client_uuid,reference,deleted:true};
 }
 
 async function createManualSale(env: Env, user: Principal, event: SyncEvent): Promise<Record<string, unknown>> {
@@ -425,9 +457,11 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
   const cash = money(p.cash);
   const transfer = money(p.transfer);
   const delivery = money(p.delivery_fee || 0);
-  const modality=text(p.modality||'LOCAL');const customer=text(p.customer);const address=text(p.address);
-  const source=text(p.source||'LOCAL');
-  if (!shiftId || !items.length || items.length > 40 || cash === null || transfer === null || delivery === null || !['LOCAL','WHATSAPP'].includes(source) || !['LOCAL','LLEVAR','DOMICILIO'].includes(modality) || (modality==='DOMICILIO'&&delivery>0&&!address)) throw new Error("Venta incompleta u origen/modalidad inválida.");
+  const rawModality=text(p.modality||'LOCAL').toUpperCase();
+  const modality=rawModality==='DOMICILIO'?'DOMICILIO':'LOCAL';
+  const customer=text(p.customer);const address=text(p.address);
+  const source=text(p.source).toUpperCase()==='WHATSAPP'?'WHATSAPP':'LOCAL';
+  if (!shiftId || !items.length || items.length > 40 || cash === null || transfer === null || delivery === null) throw new Error("Venta incompleta: revisa turno, productos y pago.");
   if (!(await openShift(env,shiftId))) throw new Error("El turno no está abierto.");
   let subtotal = 0;
   let costTotal = 0;
@@ -491,9 +525,9 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
   }
   const total = subtotal + delivery;
   if (cash + transfer !== total) throw new Error("El pago no coincide con el total de la venta.");
-  for (const [ingredientId,qty] of stock) {
-    const current = await env.DB.prepare("SELECT existencia FROM insumos WHERE id=? AND activo=1").bind(ingredientId).first<{existencia:number}>();
-    if (!current || Number(current.existencia) < qty) throw new Error("No hay existencias suficientes para esta venta.");
+  for (const ingredientId of stock.keys()) {
+    const current = await env.DB.prepare("SELECT id FROM insumos WHERE id=? AND activo=1").bind(ingredientId).first();
+    if (!current) throw new Error("Uno de los insumos de la receta ya no está activo.");
   }
   const statements = [
     env.DB.prepare("INSERT INTO ventas (client_uuid,turno_id,usuario_id,subtotal,domicilio,efectivo,transferencia,costo_insumos,notas,modalidad,cliente,direccion,origen) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -513,9 +547,11 @@ async function createSale(env: Env, user: Principal, event: SyncEvent): Promise<
         'price',d.precio_unitario,'modifiers',json(d.modificadores_json),'notes',d.notas
       )) FROM venta_detalles d WHERE d.venta_uuid=v.client_uuid),'[]'),v.creado_en
       FROM ventas v WHERE v.client_uuid=? ON CONFLICT(id) DO NOTHING`).bind(event.client_uuid),
-    ...[...stock].map(([ingredientId,qty]) => env.DB.prepare("UPDATE insumos SET existencia=existencia-?,actualizado_en=CURRENT_TIMESTAMP WHERE id=? AND existencia>=?").bind(qty,ingredientId,qty)),
-    ...[...stock].map(([ingredientId,qty]) => env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo) VALUES (?,?,?,?,'VENTA',?,?,?)")
-      .bind(event.client_uuid+":"+ingredientId,ingredientId,user.userId,shiftId,-qty,(stockValue.get(ingredientId)||0)/qty,"Descuento por venta")),
+    ...[...stock].flatMap(([ingredientId,qty]) => [
+      env.DB.prepare("INSERT INTO movimientos_inventario (client_uuid,insumo_id,usuario_id,turno_id,tipo,cantidad,costo_unitario,motivo) SELECT ?,?,?,?,'VENTA',-MIN(?,existencia),?,? FROM insumos WHERE id=? AND existencia>0")
+        .bind(event.client_uuid+":"+ingredientId,ingredientId,user.userId,shiftId,qty,(stockValue.get(ingredientId)||0)/qty,"Descuento por venta",ingredientId),
+      env.DB.prepare("UPDATE insumos SET existencia=MAX(0,existencia-?),actualizado_en=CURRENT_TIMESTAMP WHERE id=?").bind(qty,ingredientId),
+    ]),
     audit(env,event.client_uuid,user,"CREAR_VENTA","VENTA",event.client_uuid,text(p.note)||"Venta de mostrador",{total,cash,transfer,costTotal,source}),
     receipt(env,event.client_uuid,user,event.type,{total,cost_insumos:costTotal}),
   ];
@@ -652,11 +688,79 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
   const admin = await adminPrincipal(request,env);
   if (isResponse(admin)) return admin;
   if(path==="/api/admin/products"&&request.method==="GET"){
-    const rows=await env.DB.prepare("SELECT id,nombre AS name,categoria AS category,descripcion AS description,precio AS price,disponible AS active FROM productos ORDER BY categoria,nombre").all();
+    const rows=await env.DB.prepare("SELECT id,nombre AS name,categoria AS category,descripcion AS description,precio AS price,disponible AS active FROM productos WHERE eliminado=0 ORDER BY categoria,nombre").all();
     return response({products:rows.results});
+  }
+  if(path==="/api/admin/categories"&&request.method==="GET"){
+    const rows=await env.DB.prepare("SELECT nombre AS name FROM categorias_producto WHERE activa=1 ORDER BY nombre COLLATE NOCASE").all();
+    return response({categories:rows.results});
+  }
+  if(path==="/api/admin/ingredients/sellable"&&request.method==="GET"){
+    const rows=await env.DB.prepare(`SELECT i.id AS ingredient_id,i.nombre AS ingredient_name,i.unidad AS unit,i.existencia AS quantity,
+      l.producto_id AS product_id,p.nombre AS product_name,p.categoria AS category,p.descripcion AS description,
+      p.precio AS price,p.disponible AS active,p.eliminado AS deleted
+      FROM insumos i LEFT JOIN productos_insumos_venta l ON l.insumo_id=i.id
+      LEFT JOIN productos p ON p.id=l.producto_id WHERE i.activo=1 ORDER BY i.nombre COLLATE NOCASE`).all();
+    return response({ingredients:rows.results});
   }
   const body = request.method==="GET" ? {} : await bodyOf(request);
   if (!body) return response({message:"Solicitud inválida."},400);
+  if(path==="/api/admin/ingredients/sellable"&&request.method==="POST"){
+    const ingredientId=text(body.ingredient_id);
+    const category=text(body.category);
+    const price=money(body.price);
+    const ingredient=await env.DB.prepare("SELECT id,nombre,unidad FROM insumos WHERE id=? AND activo=1").bind(ingredientId).first<{id:string;nombre:string;unidad:string}>();
+    if(!ingredient)return response({message:"No se encontró el insumo activo."},404);
+    if(ingredient.unidad!=="UNIDAD")return response({message:"Solo puedes vender directamente como producto los insumos medidos por unidad."},400);
+    if(!category||price===null)return response({message:"Selecciona una categoría y un precio válido."},400);
+    const existing=await env.DB.prepare("SELECT producto_id FROM productos_insumos_venta WHERE insumo_id=?").bind(ingredientId).first<{producto_id:string}>();
+    if(existing)return response({message:"Este insumo ya tiene un producto vinculado.",product_id:existing.producto_id},409);
+    const productId=crypto.randomUUID();
+    const auditId=crypto.randomUUID();
+    try{
+      await env.DB.batch([
+        env.DB.prepare("INSERT OR IGNORE INTO categorias_producto (nombre) VALUES (?)").bind(category),
+        env.DB.prepare("INSERT INTO productos (id,nombre,categoria,descripcion,precio,disponible,eliminado) VALUES (?,?,?,'',?,1,0)").bind(productId,ingredient.nombre,category,price),
+        env.DB.prepare("INSERT INTO recetas (producto_id,insumo_id,cantidad) VALUES (?,?,1)").bind(productId,ingredientId),
+        env.DB.prepare("INSERT INTO productos_insumos_venta (insumo_id,producto_id) VALUES (?,?)").bind(ingredientId,productId),
+        audit(env,auditId,admin,"CREAR_PRODUCTO_DESDE_INSUMO","PRODUCTO",productId,"Producto de venta vinculado a insumo por unidad",{ingredient_id:ingredientId,category,price}),
+      ]);
+    }catch(error){
+      console.error("Unable to create sellable ingredient product",error);
+      return response({message:"No se pudo crear el producto desde el insumo."},500);
+    }
+    return response({ingredient_id:ingredientId,product_id:productId,name:ingredient.nombre,category,price},201);
+  }
+  if(path==="/api/admin/categories"&&request.method==="POST"){
+    const name=text(body.name);
+    if(!name||name.length>60)return response({message:"Escribe un nombre de categoría de hasta 60 caracteres."},400);
+    if(await env.DB.prepare("SELECT nombre FROM categorias_producto WHERE nombre=?").bind(name).first()){
+      return response({message:"Ya existe una categoría con ese nombre."},409);
+    }
+    const id=crypto.randomUUID();
+    try {
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO categorias_producto (nombre) VALUES (?)").bind(name),
+        audit(env,id,admin,"CREAR_CATEGORIA","CATEGORIA",name,"Alta de categoría",{}),
+      ]);
+    } catch {
+      return response({message:"No se pudo guardar la categoría."},500);
+    }
+    return response({name},201);
+  }
+  if(path==="/api/admin/products/delete"&&request.method==="POST"){
+    const id=text(body.id);
+    const product=await env.DB.prepare("SELECT nombre,disponible,eliminado FROM productos WHERE id=?").bind(id).first<{nombre:string;disponible:number;eliminado:number}>();
+    if(!product)return response({message:"No se encontró el producto."},404);
+    if(Number(product.eliminado)!==1){
+      const auditId=crypto.randomUUID();
+      await env.DB.batch([
+        env.DB.prepare("UPDATE productos SET disponible=0,eliminado=1 WHERE id=?").bind(id),
+        audit(env,auditId,admin,"ELIMINAR_PRODUCTO","PRODUCTO",id,"Retirado del catálogo",{name:product.nombre}),
+      ]);
+    }
+    return response({id,active:0,deleted:true});
+  }
   if (path === "/api/admin/users" && request.method === "POST") {
     const name = text(body.name);
     const pin = text(body.pin);
@@ -683,8 +787,9 @@ async function adminApi(request: Request, env: Env, path: string): Promise<Respo
     const changed=Boolean(old&&(old.nombre!==name||old.categoria!==category||old.descripcion!==description||Number(old.precio)!==price||Number(old.disponible)!==active));
     if (changed && !reason) return response({message:"Indica el motivo del cambio de producto."},400);
     const auditId = crypto.randomUUID();
+    await env.DB.prepare("INSERT OR IGNORE INTO categorias_producto (nombre) VALUES (?)").bind(category).run();
     const statements = [
-      env.DB.prepare("INSERT INTO productos (id,nombre,categoria,descripcion,precio,disponible) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET nombre=excluded.nombre,categoria=excluded.categoria,descripcion=excluded.descripcion,precio=excluded.precio,disponible=excluded.disponible")
+      env.DB.prepare("INSERT INTO productos (id,nombre,categoria,descripcion,precio,disponible,eliminado) VALUES (?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET nombre=excluded.nombre,categoria=excluded.categoria,descripcion=excluded.descripcion,precio=excluded.precio,disponible=excluded.disponible,eliminado=0")
         .bind(id,name,category,description,price,active),
     ];
     if (old && Number(old.precio)!==price) statements.push(env.DB.prepare("INSERT INTO historial_precios (id,producto_id,precio_anterior,precio_nuevo,usuario_id,motivo) VALUES (?,?,?,?,?,?)").bind(auditId,id,old.precio,price,admin.userId,reason));
@@ -776,6 +881,7 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
   if (path === "/api/pos/orders/local" && request.method === "POST") {
     const user = await requireUser(request,env);
     if (isResponse(user)) return user;
+    if (user.role !== "ADMIN") return response({message:"El registro de pedidos requiere ADMIN."},403);
     try {
       return await createLocalOrder(request,env,user);
     } catch (error) {
@@ -796,6 +902,7 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     return response({products});
   }
   if (path === "/api/pos/orders") {
+    if (user.role !== "ADMIN") return response({message:"La consulta de pedidos requiere ADMIN."},403);
     try {
       const rows = await env.DB.prepare("SELECT id,nombre_cliente AS customer_name,telefono AS phone,estado AS status,carrito_json AS products,total,metodo_pago AS payment_method,metodo_entrega AS modality,direccion AS address,creado_en AS created_at,receta_snapshot_json AS recipe_snapshot,insumos_consumidos AS ingredients_consumed,origen AS source FROM pedidos ORDER BY id DESC LIMIT 200").all<Record<string, unknown>>();
       const orders = rows.results.map((row)=>({...row,products:JSON.parse(String(row.products||"[]"))}));
@@ -805,13 +912,12 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     }
   }
   if (path === "/api/pos/sales-history") {
-    if (user.role !== "ADMIN") return response({message:"El historial de ventas está disponible solo para ADMIN."},403);
     const rows = await env.DB.prepare(`SELECT id,tipo AS type,referencia AS reference,
       pedido_id AS order_id,origen AS source,cliente AS customer_name,
       telefono AS phone,modalidad AS modality,direccion AS address,
       metodo_pago AS payment_method,efectivo AS cash,transferencia AS transfer,
       subtotal,domicilio AS delivery_fee,total,productos_json AS products,
-      vendido_en AS sold_at FROM ventas_historial
+      vendido_en AS sold_at FROM ventas_historial WHERE estado='CONFIRMADA'
       ORDER BY vendido_en DESC,id DESC`).all<Record<string, unknown>>();
     const sales = rows.results.map((row) => ({
       ...row,
@@ -832,19 +938,33 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     if (user.role !== "ADMIN") return response({message:"Los reportes financieros están disponibles solo para ADMIN."},403);
     const start=url.searchParams.get('start')||new Date(Date.now()-6*86400000).toISOString().slice(0,10);
     const end=url.searchParams.get('end')||new Date().toISOString().slice(0,10);
+    const bucket=url.searchParams.get('bucket')||'daily';
+    if(!['hourly','daily','weekly','monthly','yearly'].includes(bucket))return response({message:"Agrupación de estadísticas inválida."},400);
     if(!/^\d{4}-\d{2}-\d{2}$/.test(start)||!/^\d{4}-\d{2}-\d{2}$/.test(end)||start>end)return response({message:"Rango de fechas inválido."},400);
     const range="date(created_en,'-5 hours') BETWEEN ? AND ?";
+    const trendBucket=bucket==='hourly'?"strftime('%H',vendido_en,'-5 hours')":bucket==='weekly'?"strftime('%Y-W%W',vendido_en,'-5 hours')":bucket==='monthly'||bucket==='yearly'?"strftime('%Y-%m',vendido_en,'-5 hours')":"date(vendido_en,'-5 hours')";
     try {
-    const [sales,expenses,products,hours,closes,origins]=await Promise.all([
+    const [sales,expenses,products,hours,closes,origins,trend,payments,modalities,weekdays,categories,slowProducts,inventoryPurchases,expensesByPayment,costCoverage]=await Promise.all([
       env.DB.prepare("SELECT COUNT(*) AS tickets,COALESCE(AVG(total),0) AS ticket_promedio,COALESCE(SUM(total),0) AS ingresos,COALESCE(SUM(efectivo),0) AS efectivo,COALESCE(SUM(transferencia),0) AS transferencia,COALESCE(SUM(costo),0) AS costo FROM (SELECT monto AS total,monto_efectivo AS efectivo,monto_transferencia AS transferencia,(SELECT costo_insumos FROM pedidos WHERE pedidos.id=ingresos.pedido_id) AS costo,registrado_en AS created_en FROM ingresos UNION ALL SELECT efectivo+transferencia,efectivo,transferencia,costo_insumos,creado_en FROM ventas WHERE estado='CONFIRMADA') WHERE "+range).bind(start,end).first(),
       env.DB.prepare("SELECT COALESCE(SUM(monto),0) AS gastos FROM movimientos_caja WHERE tipo='GASTO' AND es_compra_inventario=0 AND date(creado_en,'-5 hours') BETWEEN ? AND ?").bind(start,end).first(),
       env.DB.prepare("SELECT producto,SUM(unidades) AS unidades,SUM(ventas) AS ventas,SUM(costo) AS costo FROM (SELECT d.nombre_snapshot AS producto,d.cantidad AS unidades,d.precio_unitario*d.cantidad AS ventas,d.costo_unitario*d.cantidad AS costo FROM venta_detalles d JOIN ventas v ON v.client_uuid=d.venta_uuid WHERE v.estado='CONFIRMADA' AND date(v.creado_en,'-5 hours') BETWEEN ? AND ? UNION ALL SELECT json_extract(line.value,'$.name') AS producto,CAST(json_extract(line.value,'$.quantity') AS INTEGER) AS unidades,CAST(json_extract(line.value,'$.price') AS INTEGER)*CAST(json_extract(line.value,'$.quantity') AS INTEGER) AS ventas,CASE WHEN p.total>0 THEN p.costo_insumos*(CAST(json_extract(line.value,'$.price') AS REAL)*CAST(json_extract(line.value,'$.quantity') AS REAL))/p.total ELSE 0 END AS costo FROM ingresos i JOIN pedidos p ON p.id=i.pedido_id CROSS JOIN json_each(p.carrito_json) line WHERE date(i.registrado_en,'-5 hours') BETWEEN ? AND ?) GROUP BY producto ORDER BY unidades DESC LIMIT 20").bind(start,end,start,end).all(),
       env.DB.prepare("SELECT strftime('%H',creado_en) AS hora,COUNT(*) AS ventas FROM (SELECT creado_en FROM ventas WHERE estado='CONFIRMADA' AND date(creado_en,'-5 hours') BETWEEN ? AND ? UNION ALL SELECT i.registrado_en AS creado_en FROM ingresos i WHERE date(i.registrado_en,'-5 hours') BETWEEN ? AND ?) GROUP BY hora ORDER BY ventas DESC LIMIT 8").bind(start,end,start,end).all(),
       env.DB.prepare("SELECT COUNT(*) AS cierres,COALESCE(SUM(CASE WHEN diferencia_efectivo<0 THEN 1 ELSE 0 END),0) AS faltantes,COALESCE(SUM(CASE WHEN diferencia_efectivo>0 THEN 1 ELSE 0 END),0) AS sobrantes,COALESCE(SUM(diferencia_efectivo),0) AS diferencia_efectivo FROM cierres_turno WHERE date(cerrado_en,'-5 hours') BETWEEN ? AND ?").bind(start,end).first(),
-      env.DB.prepare("SELECT origen AS source,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY origen").bind(start,end).all(),
+      env.DB.prepare("SELECT origen AS source,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE estado='CONFIRMADA' AND date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY origen").bind(start,end).all(),
+      env.DB.prepare(`SELECT ${trendBucket} AS bucket,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE estado='CONFIRMADA' AND date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY bucket ORDER BY bucket`).bind(start,end).all(),
+      env.DB.prepare("SELECT metodo_pago AS method,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE estado='CONFIRMADA' AND date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY metodo_pago ORDER BY total DESC").bind(start,end).all(),
+      env.DB.prepare("SELECT CASE WHEN modalidad='DOMICILIO' THEN 'DOMICILIO' ELSE 'SIN_DOMICILIO' END AS modality,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE estado='CONFIRMADA' AND date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY modality").bind(start,end).all(),
+      env.DB.prepare("SELECT CAST(strftime('%w',vendido_en,'-5 hours') AS INTEGER) AS weekday,COUNT(*) AS tickets,COALESCE(SUM(total),0) AS total FROM ventas_historial WHERE estado='CONFIRMADA' AND date(vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY weekday ORDER BY weekday").bind(start,end).all(),
+      env.DB.prepare(`SELECT COALESCE(NULLIF(json_extract(line.value,'$.category'),''),p.categoria,'Sin categoría') AS category,SUM(CAST(json_extract(line.value,'$.quantity') AS INTEGER)) AS units,COALESCE(SUM(CAST(json_extract(line.value,'$.quantity') AS INTEGER)*CAST(json_extract(line.value,'$.price') AS INTEGER)),0) AS total FROM ventas_historial h CROSS JOIN json_each(h.productos_json) line LEFT JOIN productos p ON p.id=COALESCE(json_extract(line.value,'$.productId'),json_extract(line.value,'$.product_id')) WHERE h.estado='CONFIRMADA' AND date(h.vendido_en,'-5 hours') BETWEEN ? AND ? GROUP BY category ORDER BY units DESC`).bind(start,end).all(),
+      env.DB.prepare(`SELECT p.id,p.nombre AS product,p.categoria AS category,COALESCE(SUM(CAST(json_extract(line.value,'$.quantity') AS INTEGER)),0) AS units FROM productos p LEFT JOIN ventas_historial h ON h.estado='CONFIRMADA' AND date(h.vendido_en,'-5 hours') BETWEEN ? AND ? LEFT JOIN json_each(COALESCE(h.productos_json,'[]')) line ON COALESCE(json_extract(line.value,'$.productId'),json_extract(line.value,'$.product_id'))=p.id WHERE p.eliminado=0 GROUP BY p.id ORDER BY units ASC,p.nombre LIMIT 10`).bind(start,end).all(),
+      env.DB.prepare("SELECT COUNT(*) AS movements,COALESCE(SUM(ABS(cantidad)*costo_unitario),0) AS total FROM movimientos_inventario WHERE tipo='COMPRA' AND date(creado_en,'-5 hours') BETWEEN ? AND ?").bind(start,end).first(),
+      env.DB.prepare("SELECT metodo_pago AS method,COALESCE(SUM(monto),0) AS total,COUNT(*) AS movements FROM movimientos_caja WHERE tipo='GASTO' AND es_compra_inventario=0 AND date(creado_en,'-5 hours') BETWEEN ? AND ? GROUP BY metodo_pago ORDER BY total DESC").bind(start,end).all(),
+      env.DB.prepare("SELECT COUNT(*) AS tickets,COALESCE(SUM(CASE WHEN costo>0 THEN 1 ELSE 0 END),0) AS covered FROM (SELECT (SELECT costo_insumos FROM pedidos WHERE pedidos.id=ingresos.pedido_id) AS costo,registrado_en AS created_en FROM ingresos UNION ALL SELECT costo_insumos AS costo,creado_en AS created_en FROM ventas WHERE estado='CONFIRMADA') WHERE "+range).bind(start,end).first(),
     ]);
     const totals=sales as Record<string,number>|null;const expenseTotal=Number((expenses as {gastos?:number}|null)?.gastos||0);
-    return response({start,end,summary:{...totals,gastos:expenseTotal,utilidad_bruta:Number(totals?.ingresos||0)-Number(totals?.costo||0),utilidad_neta:Number(totals?.ingresos||0)-Number(totals?.costo||0)-expenseTotal},products:products.results,peak_hours:hours.results,closures:closes,sales_by_origin:origins.results});
+    const coverage=costCoverage as {tickets:number;covered:number}|null;
+    const purchases=inventoryPurchases as {movements:number;total:number}|null;
+    return response({start,end,bucket,summary:{...totals,gastos:expenseTotal,utilidad_bruta:Number(totals?.ingresos||0)-Number(totals?.costo||0),utilidad_neta:Number(totals?.ingresos||0)-Number(totals?.costo||0)-expenseTotal},products:products.results,products_slowest:slowProducts.results,categories:categories.results,peak_hours:hours.results,peak_weekdays:weekdays.results,closures:closes,sales_by_origin:origins.results,sales_trend:trend.results,payment_methods:payments.results,delivery_modes:modalities.results,inventory_purchases:{movements:Number(purchases?.movements||0),total:Number(purchases?.total||0)},expenses_by_payment:expensesByPayment.results,cost_coverage_pct:Number(coverage?.tickets||0)?Math.round(100*Number(coverage?.covered||0)/Number(coverage?.tickets||1)):0});
     } catch (error) {
       console.error("POS report query failed", error);
       return response({message:"No se pudo cargar el reporte de ventas. Revisa los registros del Worker."},500);
@@ -856,7 +976,7 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
     env.DB.prepare("SELECT COALESCE(SUM(estado='RECIBIDO'),0) AS recibidos,COALESCE(SUM(estado='TERMINADO'),0) AS terminados,COALESCE(SUM(estado='ENTREGADO'),0) AS entregados,COALESCE(SUM(estado='CANCELADO'),0) AS cancelados FROM pedidos").first(),
     env.DB.prepare("SELECT t.id,t.usuario_id AS owner_id,u.nombre AS owner_name,t.base_inicial,t.abierto_en FROM turnos t JOIN usuarios u ON u.id=t.usuario_id WHERE t.estado='ABIERTO' LIMIT 1").first(),
     env.DB.prepare("SELECT id,nombre AS name,existencia AS quantity,stock_minimo AS minimum,unidad AS unit FROM insumos WHERE activo=1 AND existencia<=stock_minimo ORDER BY existencia-stock_minimo LIMIT 8").all(),
-    env.DB.prepare("SELECT origen AS source,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE date(vendido_en,'-5 hours')=date('now','-5 hours') GROUP BY origen").all(),
+    env.DB.prepare("SELECT origen AS source,COALESCE(SUM(total),0) AS total,COUNT(*) AS tickets FROM ventas_historial WHERE estado='CONFIRMADA' AND date(vendido_en,'-5 hours')=date('now','-5 hours') GROUP BY origen").all(),
     env.DB.prepare(`SELECT t.id,t.usuario_id AS user_id,u.nombre AS user_name,t.base_inicial,t.abierto_en,
       COALESCE((SELECT SUM(efectivo) FROM ventas WHERE turno_id=t.id AND estado='CONFIRMADA'),0)+COALESCE((SELECT SUM(monto_efectivo) FROM ingresos WHERE turno_id=t.id),0) AS ventas_efectivo,
       COALESCE((SELECT SUM(transferencia) FROM ventas WHERE turno_id=t.id AND estado='CONFIRMADA'),0)+COALESCE((SELECT SUM(monto_transferencia) FROM ingresos WHERE turno_id=t.id),0) AS ventas_transferencia,
@@ -911,7 +1031,7 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
       transferencia_neta: transferSales - transferExpenses,
     };
   }
-  const sharedOpenShifts = openShifts.results.map((row) => {
+  const sharedOpenShifts: Array<Record<string, unknown>> = openShifts.results.map((row) => {
     const base = Number(row.base_inicial || 0);
     const cashSales = Number(row.ventas_efectivo || 0);
     const transferSales = Number(row.ventas_transferencia || 0);
@@ -925,5 +1045,18 @@ export async function handlePos(request: Request, env: Env): Promise<Response | 
       transferencia_neta: transferSales - transferExpenses,
     };
   });
-  return response({user:{id:user.userId,name:user.name,role:user.role},income:user.role==="ADMIN"?cashSummary:null,orders:states,open_shift:shift,cash_summary:shiftCashSummary,open_shifts:sharedOpenShifts,alerts:lowStock.results,sales_by_origin:user.role==="ADMIN"?origins.results:[]});
+  const admin = user.role === "ADMIN";
+  const safeShift = (row: Record<string, unknown> | null) => row ? admin ? row : ({
+    id: row.id,
+    owner_id: row.owner_id,
+    owner_name: row.owner_name,
+    abierto_en: row.abierto_en,
+  }) : null;
+  const safeOpenShifts = admin ? sharedOpenShifts : sharedOpenShifts.map((row) => ({
+    id: row.id,
+    user_id: row.user_id,
+    user_name: row.user_name,
+    abierto_en: row.abierto_en,
+  }));
+  return response({user:{id:user.userId,name:user.name,role:user.role},income:admin?cashSummary:null,orders:admin?states:null,open_shift:safeShift(shift as Record<string,unknown>|null),cash_summary:admin?shiftCashSummary:null,open_shifts:safeOpenShifts,alerts:admin?lowStock.results:[],sales_by_origin:admin?origins.results:[]});
 }

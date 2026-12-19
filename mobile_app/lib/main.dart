@@ -5,8 +5,980 @@ import 'package:uuid/uuid.dart';
 import 'data/api_client.dart';
 import 'data/pos_database.dart';
 
+Future<Map<String, dynamic>> dashboardWithOfflineCache(
+  ApiClient api,
+  PosDatabase database,
+) async {
+  final role = await api.role ?? 'CAJERO';
+  final key = 'dashboard_$role';
+  late Map<String, dynamic> data;
+  try {
+    data = await api.dashboard();
+    await database.saveLocalJson(key, {
+      'saved_at': DateTime.now().toUtc().toIso8601String(),
+      'data': data,
+    });
+  } catch (_) {
+    final cached = await database.readLocalJson(key);
+    final snapshot = cached?['data'];
+    data = snapshot is Map<String, dynamic>
+        ? {...snapshot, '_offline': true}
+        : <String, dynamic>{'_offline': true};
+  }
+  final events = await database.pendingEvents(limit: 1000);
+  final pendingSales = await _pendingSaleRows(database, events);
+  final cachedIngredients = await database.allCachedIngredients();
+  if (cachedIngredients.isNotEmpty) {
+    data['alerts'] = cachedIngredients
+        .where((item) => item.quantity <= item.minimum)
+        .take(8)
+        .map((item) => {
+          'id': item.ingredientId,
+          'name': item.name,
+          'quantity': item.quantity,
+          'minimum': item.minimum,
+          'unit': item.unit,
+        })
+        .toList();
+  }
+  final dashboard = _applyPendingDashboard(
+    data,
+    events,
+    pendingSales,
+    await database.getOpenShift(),
+  );
+  // The outbox only contains unsynced events. Once an event is synchronized,
+  // it must still be reflected immediately even if the dashboard aggregate on
+  // the server is stale. Sales history is deduplicated against local UUIDs.
+  if (role == 'ADMIN') {
+    try {
+      final history = await salesHistoryWithOfflineCache(
+        api: api,
+        database: database,
+      );
+      _reconcileDashboardIncome(dashboard, history);
+    } catch (_) {
+      // Keep the dashboard and its offline cache usable if history is unavailable.
+    }
+  } else {
+    // Scrub old offline dashboard snapshots too, so a cashier cannot see
+    // totals cached by an earlier version of the app.
+    final visibleShift = dashboard['open_shift'];
+    dashboard['open_shift'] = visibleShift is Map
+        ? {
+            for (final key in ['id', 'owner_id', 'owner_name', 'abierto_en'])
+              if (visibleShift.containsKey(key)) key: visibleShift[key],
+          }
+        : null;
+    dashboard['open_shifts'] = (dashboard['open_shifts'] as List? ?? const [])
+        .whereType<Map>()
+        .map((row) => {
+          for (final key in ['id', 'user_id', 'user_name', 'abierto_en'])
+            if (row.containsKey(key)) key: row[key],
+        })
+        .toList();
+    dashboard['income'] = null;
+    dashboard['cash_summary'] = null;
+    dashboard['sales_by_origin'] = const [];
+    dashboard['orders'] = null;
+    dashboard['alerts'] = const [];
+    await database.saveLocalJson(key, {
+      'saved_at': DateTime.now().toUtc().toIso8601String(),
+      'data': dashboard,
+    });
+  }
+  return dashboard;
+}
+
+Future<Map<String, dynamic>> reportsWithOfflineCache({
+  required ApiClient api,
+  required PosDatabase database,
+  required String start,
+  required String end,
+  String bucket = 'daily',
+}) async {
+  final key = 'report_${await api.userId ?? 'user'}_${start}_${end}_$bucket';
+  late Map<String, dynamic> report;
+  try {
+    report = await api.reports(start: start, end: end, bucket: bucket);
+    await database.saveLocalJson(key, {
+      'saved_at': DateTime.now().toUtc().toIso8601String(),
+      'data': report,
+    });
+  } catch (_) {
+    final cached = await database.readLocalJson(key);
+    final snapshot = cached?['data'];
+    report = snapshot is Map<String, dynamic>
+        ? {...snapshot, '_offline': true}
+        : <String, dynamic>{
+            '_offline': true,
+            '_local_only': true,
+            'summary': {
+              'tickets': 0,
+              'ingresos': 0,
+              'efectivo': 0,
+              'transferencia': 0,
+              'costo': 0,
+              'gastos': 0,
+            },
+            'products': <dynamic>[],
+            'peak_hours': <dynamic>[],
+            'closures': {
+              'cierres': 0,
+              'faltantes': 0,
+              'sobrantes': 0,
+              'diferencia_efectivo': 0,
+            },
+            'sales_by_origin': <dynamic>[],
+            'sales_trend': <dynamic>[],
+            'payment_methods': <dynamic>[],
+            'delivery_modes': <dynamic>[],
+            'peak_weekdays': <dynamic>[],
+            'categories': <dynamic>[],
+            'products_slowest': <dynamic>[],
+            'inventory_purchases': {'movements': 0, 'total': 0},
+            'expenses_by_payment': <dynamic>[],
+            'cost_coverage_pct': 0,
+          };
+  }
+  final events = await database.pendingEvents(limit: 1000);
+  final sales = await _pendingSaleRows(database, events);
+  final result = _applyPendingReport(report, events, sales, start, end, bucket);
+  try {
+    final history = await salesHistoryWithOfflineCache(
+      api: api,
+      database: database,
+    );
+    _reconcileReportIncome(result, history, start, end);
+    if (result['_offline'] == true || result['_local_only'] == true) {
+      _rebuildOfflineReportCharts(result, history, start, end, bucket);
+    }
+  } catch (_) {
+    // Retain the report computed from its cache and pending outbox events.
+  }
+  return result;
+}
+
+void _rebuildOfflineReportCharts(
+  Map<String, dynamic> report,
+  List<Map<String, dynamic>> history,
+  String start,
+  String end,
+  String bucket,
+) {
+  final selected = history.where((sale) {
+    final day = _saleDay(sale);
+    return day.isNotEmpty && day.compareTo(start) >= 0 && day.compareTo(end) <= 0;
+  }).toList();
+  if (selected.isEmpty) return;
+
+  final trend = <String, Map<String, dynamic>>{};
+  final hours = <String, Map<String, dynamic>>{};
+  final weekdays = <int, Map<String, dynamic>>{};
+  final payments = <String, Map<String, dynamic>>{};
+  final delivery = <String, Map<String, dynamic>>{};
+  final origins = <String, Map<String, dynamic>>{};
+  final products = <String, Map<String, dynamic>>{};
+  final categories = <String, Map<String, dynamic>>{};
+
+  for (final sale in selected) {
+    final date = _saleDate(sale);
+    if (date == null) continue;
+    final total = _asNum(sale['total']).toInt();
+    final trendKey = bucket == 'hourly'
+        ? date.hour.toString().padLeft(2, '0')
+        : _localDay(date);
+    final trendRow = trend.putIfAbsent(trendKey, () => {
+      'bucket': trendKey,
+      'total': 0,
+      'tickets': 0,
+    });
+    trendRow['total'] = _asNum(trendRow['total']) + total;
+    trendRow['tickets'] = _asNum(trendRow['tickets']) + 1;
+
+    final hour = date.hour.toString().padLeft(2, '0');
+    final hourRow = hours.putIfAbsent(hour, () => {'hora': hour, 'ventas': 0});
+    hourRow['ventas'] = _asNum(hourRow['ventas']) + 1;
+    final weekday = date.weekday % 7;
+    final weekdayRow = weekdays.putIfAbsent(weekday, () => {
+      'weekday': weekday,
+      'tickets': 0,
+      'total': 0,
+    });
+    weekdayRow['tickets'] = _asNum(weekdayRow['tickets']) + 1;
+    weekdayRow['total'] = _asNum(weekdayRow['total']) + total;
+
+    final method = sale['payment_method']?.toString() ?? 'Otro';
+    final paymentRow = payments.putIfAbsent(method, () => {
+      'method': method,
+      'total': 0,
+      'tickets': 0,
+    });
+    paymentRow['total'] = _asNum(paymentRow['total']) + total;
+    paymentRow['tickets'] = _asNum(paymentRow['tickets']) + 1;
+
+    final modality = sale['modality']?.toString() == 'DOMICILIO'
+        ? 'DOMICILIO'
+        : 'SIN_DOMICILIO';
+    final deliveryRow = delivery.putIfAbsent(modality, () => {
+      'modality': modality,
+      'total': 0,
+      'tickets': 0,
+    });
+    deliveryRow['total'] = _asNum(deliveryRow['total']) + total;
+    deliveryRow['tickets'] = _asNum(deliveryRow['tickets']) + 1;
+
+    final source = sale['source']?.toString() ?? 'LOCAL';
+    final originRow = origins.putIfAbsent(source, () => {
+      'source': source,
+      'total': 0,
+      'tickets': 0,
+    });
+    originRow['total'] = _asNum(originRow['total']) + total;
+    originRow['tickets'] = _asNum(originRow['tickets']) + 1;
+
+    for (final item in (sale['products'] as List? ?? const [])) {
+      if (item is! Map) continue;
+      final name = item['name']?.toString() ?? 'Producto';
+      final quantity = _asNum(item['quantity']).toInt();
+      final lineTotal = _asNum(item['price']).toInt() * quantity;
+      final product = products.putIfAbsent(name, () => {
+        'producto': name,
+        'unidades': 0,
+        'ventas': 0,
+        'costo': 0,
+      });
+      product['unidades'] = _asNum(product['unidades']) + quantity;
+      product['ventas'] = _asNum(product['ventas']) + lineTotal;
+      product['costo'] = _asNum(product['costo']) +
+          _asNum(item['cost_snapshot']) * quantity;
+
+      final categoryName = item['category']?.toString().trim().isNotEmpty == true
+          ? item['category'].toString()
+          : 'Sin categoría';
+      final category = categories.putIfAbsent(categoryName, () => {
+        'category': categoryName,
+        'units': 0,
+        'total': 0,
+      });
+      category['units'] = _asNum(category['units']) + quantity;
+      category['total'] = _asNum(category['total']) + lineTotal;
+    }
+  }
+
+  report['sales_trend'] = trend.values.toList()
+    ..sort((a, b) => a['bucket'].toString().compareTo(b['bucket'].toString()));
+  report['peak_hours'] = hours.values.toList()
+    ..sort((a, b) => _asNum(b['ventas']).compareTo(_asNum(a['ventas'])));
+  report['peak_weekdays'] = weekdays.values.toList()
+    ..sort((a, b) => _asNum(a['weekday']).compareTo(_asNum(b['weekday'])));
+  report['payment_methods'] = payments.values.toList()
+    ..sort((a, b) => _asNum(b['total']).compareTo(_asNum(a['total'])));
+  report['delivery_modes'] = delivery.values.toList();
+  report['sales_by_origin'] = origins.values.toList();
+  report['products'] = products.values.toList()
+    ..sort((a, b) => _asNum(b['unidades']).compareTo(_asNum(a['unidades'])));
+  report['products_slowest'] = products.values.toList()
+    ..sort((a, b) => _asNum(a['unidades']).compareTo(_asNum(b['unidades'])));
+  report['categories'] = categories.values.toList()
+    ..sort((a, b) => _asNum(b['units']).compareTo(_asNum(a['units'])));
+}
+
+Future<List<Map<String, dynamic>>> salesHistoryWithOfflineCache({
+  required ApiClient api,
+  required PosDatabase database,
+}) async {
+  final key = 'sales_history_${await api.userId ?? 'user'}';
+  late List<Map<String, dynamic>> rows;
+  try {
+    rows = await api.salesHistory();
+    await database.saveLocalJson(key, {
+      'saved_at': DateTime.now().toUtc().toIso8601String(),
+      'rows': rows,
+    });
+  } catch (_) {
+    final cached = await database.readLocalJson(key);
+    final snapshot = cached?['rows'];
+    rows = snapshot is List
+        ? snapshot.whereType<Map>().map((row) => {
+            ...Map<String, dynamic>.from(row),
+            '_offline': true,
+          }).toList()
+        : <Map<String, dynamic>>[];
+  }
+  final localEvents = await database.localSaleEvents(limit: 1000);
+  final localRows = await _pendingSaleRows(database, localEvents);
+  for (final localRow in localRows) {
+    final uuid = localRow['_client_uuid']?.toString();
+    final orderId = localRow['order_id']?.toString();
+    final remoteIndex = rows.indexWhere((row) =>
+        row['reference']?.toString() == uuid ||
+        (orderId != null && row['order_id']?.toString() == orderId));
+    if (remoteIndex < 0) {
+      rows.add({...localRow, '_local_only': true});
+    } else {
+      final remote = rows[remoteIndex];
+      final localProducts = localRow['products'] as List? ?? const [];
+      rows[remoteIndex] = {
+        ...localRow,
+        ...remote,
+        'products': localProducts.isNotEmpty
+            ? localProducts
+            : remote['products'] ?? const [],
+        '_client_uuid': uuid,
+        '_shift_id': localRow['_shift_id'],
+        '_cost': localRow['_cost'],
+        '_pending': localRow['_pending'],
+        '_offline': localRow['_offline'],
+        '_local_only': false,
+      };
+    }
+  }
+  final deletedReferences = await database.deletedSaleReferences();
+  rows.removeWhere((row) => deletedReferences.contains(
+        row['reference']?.toString() ?? row['_client_uuid']?.toString() ?? '',
+      ));
+  DateTime saleDate(Map<String, dynamic> row) =>
+      _saleDate(row) ?? DateTime(1970);
+  rows.sort((a, b) => saleDate(b).compareTo(saleDate(a)));
+  return rows;
+}
+
 const green = Color(0xFF155F4B);
 const orange = Color(0xFFE78A24);
+const defaultDeliveryFee = 1000;
+
+Map<String, dynamic> _eventPayload(SyncOutboxData event) {
+  try {
+    final value = jsonDecode(event.payloadJson);
+    return value is Map<String, dynamic> ? value : <String, dynamic>{};
+  } catch (_) {
+    return <String, dynamic>{};
+  }
+}
+
+num _asNum(Object? value) => num.tryParse(value?.toString() ?? '') ?? 0;
+
+String _localDay(DateTime date) {
+  final local = date.toLocal();
+  return '${local.year.toString().padLeft(4, '0')}-${local.month.toString().padLeft(2, '0')}-${local.day.toString().padLeft(2, '0')}';
+}
+
+DateTime? _saleDate(Map<String, dynamic> sale) {
+  final createdAt = sale['created_at']?.toString();
+  if (createdAt != null && createdAt.isNotEmpty) {
+    return DateTime.tryParse(createdAt)?.toLocal();
+  }
+  final soldAt = sale['sold_at']?.toString();
+  if (soldAt == null || soldAt.isEmpty) return null;
+  // SQLite timestamps from the Worker have no timezone suffix and are UTC.
+  final hasTimezone = RegExp(r'(Z|[+-]\d{2}:?\d{2})$').hasMatch(soldAt);
+  final normalized = soldAt.contains('T') ? soldAt : soldAt.replaceFirst(' ', 'T');
+  return DateTime.tryParse(hasTimezone ? normalized : '${normalized}Z')?.toLocal();
+}
+
+String _saleDay(Map<String, dynamic> sale) {
+  final date = _saleDate(sale);
+  return date == null ? '' : _localDay(date);
+}
+
+void _reconcileDashboardIncome(
+  Map<String, dynamic> dashboard,
+  List<Map<String, dynamic>> history,
+) {
+  final today = _localDay(DateTime.now());
+  final todaySales = history.where((sale) => _saleDay(sale) == today).toList();
+  if (todaySales.isEmpty) return;
+
+  var tickets = 0;
+  var total = 0;
+  var cash = 0;
+  var transfer = 0;
+  final origins = <String, Map<String, dynamic>>{};
+  for (final sale in todaySales) {
+    tickets++;
+    final saleTotal = _asNum(sale['total']).toInt();
+    total += saleTotal;
+    cash += _asNum(sale['cash']).toInt();
+    transfer += _asNum(sale['transfer']).toInt();
+    final source = sale['source']?.toString() ?? 'LOCAL';
+    final origin = origins.putIfAbsent(source, () => {
+      'source': source,
+      'total': 0,
+      'tickets': 0,
+    });
+    origin['total'] = _asNum(origin['total']) + saleTotal;
+    origin['tickets'] = _asNum(origin['tickets']) + 1;
+  }
+  dashboard['income'] = {
+    'tickets': tickets,
+    'total': total,
+    'efectivo': cash,
+    'transferencia': transfer,
+  };
+  dashboard['sales_by_origin'] = origins.values.toList();
+}
+
+void _reconcileReportIncome(
+  Map<String, dynamic> report,
+  List<Map<String, dynamic>> history,
+  String start,
+  String end,
+) {
+  final selected = history.where((sale) {
+    final day = _saleDay(sale);
+    return day.isNotEmpty && day.compareTo(start) >= 0 && day.compareTo(end) <= 0;
+  }).toList();
+  if (selected.isEmpty) return;
+
+  final summary = Map<String, dynamic>.from(
+    (report['summary'] as Map?)?.cast<String, dynamic>() ?? const {},
+  );
+  var cash = 0;
+  var transfer = 0;
+  var total = 0;
+  final origins = <String, Map<String, dynamic>>{};
+  for (final sale in selected) {
+    final saleTotal = _asNum(sale['total']).toInt();
+    total += saleTotal;
+    cash += _asNum(sale['cash']).toInt();
+    transfer += _asNum(sale['transfer']).toInt();
+    final source = sale['source']?.toString() ?? 'LOCAL';
+    final origin = origins.putIfAbsent(source, () => {
+      'source': source,
+      'total': 0,
+      'tickets': 0,
+    });
+    origin['total'] = _asNum(origin['total']) + saleTotal;
+    origin['tickets'] = _asNum(origin['tickets']) + 1;
+  }
+  summary['tickets'] = selected.length;
+  summary['ingresos'] = total;
+  summary['efectivo'] = cash;
+  summary['transferencia'] = transfer;
+  summary['ticket_promedio'] = total / selected.length;
+  summary['utilidad_bruta'] = total - _asNum(summary['costo']);
+  summary['utilidad_neta'] = total -
+      _asNum(summary['costo']) -
+      _asNum(summary['gastos']);
+  report['summary'] = summary;
+  report['sales_by_origin'] = origins.values.toList();
+}
+
+Future<List<Map<String, dynamic>>> _pendingSaleRows(
+  PosDatabase database,
+  List<SyncOutboxData> events,
+) async {
+  final rows = <Map<String, dynamic>>[];
+  for (final event in events) {
+    final payload = _eventPayload(event);
+    final pending = event.syncedAt == null;
+    if (event.eventType == 'sale') {
+      final items = (payload['items'] as List? ?? const [])
+          .whereType<Map>()
+          .map((item) => {
+            'productId': item['product_id']?.toString() ?? '',
+            'name': item['name']?.toString() ?? 'Producto',
+            'category': item['category']?.toString() ?? '',
+            'quantity': _asNum(item['quantity']).toInt(),
+            'price': _asNum(item['price']).toInt(),
+            'cost_snapshot': _asNum(item['cost_snapshot']),
+            'modifiers': item['modifiers'] ?? const [],
+            'notes': item['notes']?.toString() ?? '',
+          })
+          .toList();
+      final cashValue = _asNum(payload['cash']).toInt();
+      final transferValue = _asNum(payload['transfer']).toInt();
+      final cost = (payload['items'] as List? ?? const []).whereType<Map>().fold<num>(
+        0,
+        (sum, item) => sum + _asNum(item['cost_snapshot']) * _asNum(item['quantity']),
+      );
+      final modality = payload['modality']?.toString() ?? 'LOCAL';
+      rows.add({
+        'type': 'VENTA',
+        'reference': event.clientUuid,
+        'customer_name': payload['customer']?.toString().isNotEmpty == true
+            ? payload['customer'].toString()
+            : 'Cliente local',
+        'phone': '',
+        'source': payload['source']?.toString() == 'WHATSAPP'
+            ? 'WHATSAPP'
+            : 'LOCAL',
+        'modality': modality,
+        'address': payload['address']?.toString() ?? '',
+        'delivery_fee': _asNum(payload['delivery_fee']).toInt(),
+        'total': cashValue + transferValue,
+        'cash': cashValue,
+        'transfer': transferValue,
+        'cost': cost,
+        '_cost': cost,
+        'payment_method': cashValue > 0 && transferValue > 0
+            ? 'Mixto'
+            : cashValue > 0
+            ? 'Efectivo'
+            : 'Transferencia',
+        'products': items,
+        'created_at': event.createdAt.toIso8601String(),
+        'sold_at': event.createdAt.toLocal().toString(),
+        'status': pending ? 'PENDIENTE DE SINCRONIZAR' : 'ENTREGADO',
+        '_offline': pending,
+        '_client_uuid': event.clientUuid,
+        '_shift_id': payload['shift_id']?.toString(),
+        '_pending': pending,
+      });
+    } else if (event.eventType == 'manual_sale') {
+      final amount = _asNum(payload['amount']).toInt();
+      final cashValue = _asNum(payload['cash']).toInt();
+      final transferValue = _asNum(payload['transfer']).toInt();
+      rows.add({
+        'type': 'VENTA',
+        'reference': event.clientUuid,
+        'customer_name': 'Venta manual',
+        'phone': '',
+        'source': payload['source']?.toString() == 'WHATSAPP'
+            ? 'WHATSAPP'
+            : 'LOCAL',
+        'modality': payload['modality']?.toString() ?? 'LOCAL',
+        'address': '',
+        'delivery_fee': 0,
+        'total': amount,
+        'cash': cashValue,
+        'transfer': transferValue,
+        'cost': 0,
+        '_cost': 0,
+        'payment_method': cashValue > 0 && transferValue > 0
+            ? 'Mixto'
+            : cashValue > 0
+            ? 'Efectivo'
+            : 'Transferencia',
+        'products': const [],
+        'created_at': event.createdAt.toIso8601String(),
+        'sold_at': event.createdAt.toLocal().toString(),
+        'status': pending ? 'PENDIENTE DE SINCRONIZAR' : 'ENTREGADO',
+        '_offline': pending,
+        '_client_uuid': event.clientUuid,
+        '_shift_id': payload['shift_id']?.toString(),
+        '_pending': pending,
+      });
+    } else if (event.eventType == 'local_delivered' ||
+        event.eventType == 'whatsapp_delivered') {
+      final orderId = int.tryParse(payload['order_id']?.toString() ?? '');
+      final order = orderId == null ? null : await database.cachedOrder(orderId);
+      if (order == null) continue;
+      final cashValue = event.eventType == 'local_delivered'
+          ? _asNum(payload['cash']).toInt()
+          : order.paymentMethod == 'Transferencia'
+          ? 0
+          : order.total;
+      final transferValue = event.eventType == 'local_delivered'
+          ? _asNum(payload['transfer']).toInt()
+          : order.total - cashValue;
+      rows.add({
+        'type': 'VENTA',
+        'order_id': order.orderId,
+        'reference': event.clientUuid,
+        'customer_name': order.customerName,
+        'phone': order.phone,
+        'source': order.source,
+        'modality': order.address.isNotEmpty ? 'DOMICILIO' : 'LOCAL',
+        'address': order.address,
+        'delivery_fee': 0,
+        'total': order.total,
+        'cash': cashValue,
+        'transfer': transferValue,
+        'cost': 0,
+        '_cost': 0,
+        'payment_method': cashValue > 0 && transferValue > 0
+            ? 'Mixto'
+            : cashValue > 0
+            ? 'Efectivo'
+            : 'Transferencia',
+        'products': jsonDecode(order.productsJson),
+        'created_at': event.createdAt.toIso8601String(),
+        'sold_at': event.createdAt.toLocal().toString(),
+        'status': pending ? 'PENDIENTE DE SINCRONIZAR' : 'ENTREGADO',
+        '_offline': pending,
+        '_client_uuid': event.clientUuid,
+        '_shift_id': payload['shift_id']?.toString(),
+        '_pending': pending,
+      });
+    }
+  }
+  final deletedReferences = await database.deletedSaleReferences();
+  rows.removeWhere((row) => deletedReferences.contains(
+        row['reference']?.toString() ?? row['_client_uuid']?.toString() ?? '',
+      ));
+  return rows;
+}
+
+Map<String, dynamic> _applyPendingDashboard(
+  Map<String, dynamic> original,
+  List<SyncOutboxData> events,
+  List<Map<String, dynamic>> sales,
+  LocalShift? localShift,
+) {
+  final data = Map<String, dynamic>.from(original);
+  if (localShift != null) {
+    data['open_shift'] = {
+      'id': localShift.shiftId,
+      'owner_id': localShift.userId,
+      'base_inicial': localShift.openingCash,
+      'abierto_en': localShift.openedAt.toIso8601String(),
+    };
+  } else {
+    final open = data['open_shift'];
+    final closedLocally = events.any((event) {
+      if (event.eventType != 'shift_close') return false;
+      return _eventPayload(event)['shift_id']?.toString() ==
+          (open is Map ? open['id']?.toString() : null);
+    });
+    if (closedLocally) {
+      data['open_shift'] = null;
+      data['cash_summary'] = null;
+    }
+  }
+
+  final today = _localDay(DateTime.now());
+  final todaySales = sales.where((sale) =>
+      _localDay(DateTime.tryParse(sale['created_at']?.toString() ?? '') ?? DateTime(1970)) == today);
+  final income = Map<String, dynamic>.from(
+    (data['income'] as Map?)?.cast<String, dynamic>() ?? const {},
+  );
+  final byOrigin = <String, Map<String, dynamic>>{};
+  for (final value in (data['sales_by_origin'] as List? ?? const [])) {
+    if (value is Map) {
+      final row = Map<String, dynamic>.from(value);
+      byOrigin[row['source']?.toString() ?? 'LOCAL'] = row;
+    }
+  }
+  var tickets = 0;
+  var total = 0;
+  var cashTotal = 0;
+  var transferTotal = 0;
+  for (final sale in todaySales) {
+    tickets++;
+    total += _asNum(sale['total']).toInt();
+    cashTotal += _asNum(sale['cash']).toInt();
+    transferTotal += _asNum(sale['transfer']).toInt();
+    final source = sale['source']?.toString() ?? 'LOCAL';
+    final row = byOrigin.putIfAbsent(source, () => {
+      'source': source,
+      'total': 0,
+      'tickets': 0,
+    });
+    row['total'] = _asNum(row['total']) + _asNum(sale['total']);
+    row['tickets'] = _asNum(row['tickets']) + 1;
+  }
+  if (tickets > 0) {
+    income['tickets'] = _asNum(income['tickets']) + tickets;
+    income['total'] = _asNum(income['total']) + total;
+    income['efectivo'] = _asNum(income['efectivo']) + cashTotal;
+    income['transferencia'] = _asNum(income['transferencia']) + transferTotal;
+    data['income'] = income;
+    data['sales_by_origin'] = byOrigin.values.toList();
+  }
+
+  final openShift = data['open_shift'];
+  final shiftId = openShift is Map ? openShift['id']?.toString() : null;
+  if (shiftId != null) {
+    final base = Map<String, dynamic>.from(
+      (data['cash_summary'] as Map?)?.cast<String, dynamic>() ?? const {},
+    );
+    base['base_inicial'] = _asNum(base['base_inicial']).toInt() == 0 && localShift != null
+        ? localShift.openingCash
+        : _asNum(base['base_inicial']);
+    var cashSales = 0;
+    var transferSales = 0;
+    var cashExpenses = 0;
+    var transferExpenses = 0;
+    var additions = 0;
+    for (final sale in sales.where((row) => row['_shift_id']?.toString() == shiftId)) {
+      cashSales += _asNum(sale['cash']).toInt();
+      transferSales += _asNum(sale['transfer']).toInt();
+    }
+    for (final event in events) {
+      final payload = _eventPayload(event);
+      if (payload['shift_id']?.toString() != shiftId) continue;
+      if (event.eventType == 'cash_movement') {
+        final amount = _asNum(payload['amount']).toInt();
+        final method = payload['payment_method']?.toString() ?? 'Efectivo';
+        if (payload['movement_type'] == 'APORTE_BASE') {
+          additions += amount;
+        } else if (payload['movement_type'] == 'GASTO') {
+          if (method == 'Transferencia') {
+            transferExpenses += amount;
+          } else {
+            cashExpenses += amount;
+          }
+        }
+      } else if (event.eventType == 'inventory_purchase' &&
+          payload['register_cash'] == true) {
+        final amount = _asNum(payload['total_cost']).toInt();
+        if (payload['payment_method'] == 'Transferencia') {
+          transferExpenses += amount;
+        } else {
+          cashExpenses += amount;
+        }
+      }
+    }
+    base['ventas_efectivo'] = _asNum(base['ventas_efectivo']) + cashSales;
+    base['ventas_transferencia'] =
+        _asNum(base['ventas_transferencia']) + transferSales;
+    base['gastos_efectivo'] = _asNum(base['gastos_efectivo']) + cashExpenses;
+    base['gastos_transferencia'] =
+        _asNum(base['gastos_transferencia']) + transferExpenses;
+    base['aportes_base'] = _asNum(base['aportes_base']) + additions;
+    base['efectivo_esperado'] = _asNum(base['base_inicial']) +
+        _asNum(base['ventas_efectivo']) -
+        _asNum(base['gastos_efectivo']) +
+        _asNum(base['aportes_base']);
+    base['transferencia_neta'] = _asNum(base['ventas_transferencia']) -
+        _asNum(base['gastos_transferencia']);
+    data['cash_summary'] = base;
+  }
+  return data;
+}
+
+Map<String, dynamic> _applyPendingReport(
+  Map<String, dynamic> original,
+  List<SyncOutboxData> events,
+  List<Map<String, dynamic>> sales,
+  String start,
+  String end,
+  String bucket,
+) {
+  final report = Map<String, dynamic>.from(original);
+  final summary = Map<String, dynamic>.from(
+    (report['summary'] as Map?)?.cast<String, dynamic>() ?? const {},
+  );
+  final selectedSales = sales.where((sale) {
+    final date = _localDay(
+      DateTime.tryParse(sale['created_at']?.toString() ?? '') ?? DateTime(1970),
+    );
+    return date.compareTo(start) >= 0 && date.compareTo(end) <= 0;
+  }).toList();
+  var pendingIncome = 0;
+  var pendingCash = 0;
+  var pendingTransfer = 0;
+  var pendingCost = 0;
+  final products = <String, Map<String, dynamic>>{};
+  final origins = <String, Map<String, dynamic>>{};
+  final hours = <String, Map<String, dynamic>>{};
+  Map<String, Map<String, dynamic>> indexedRows(String field, String key) => {
+    for (final value in (report[field] as List? ?? const []))
+      if (value is Map)
+        (value[key]?.toString() ?? ''): Map<String, dynamic>.from(value),
+  };
+  final trend = indexedRows('sales_trend', 'bucket');
+  final payments = indexedRows('payment_methods', 'method');
+  final modalities = indexedRows('delivery_modes', 'modality');
+  final weekdays = indexedRows('peak_weekdays', 'weekday');
+  final categories = indexedRows('categories', 'category');
+  final slowProducts = indexedRows('products_slowest', 'product');
+  final expenseMethods = indexedRows('expenses_by_payment', 'method');
+  final purchaseSummary = Map<String, dynamic>.from(
+    (report['inventory_purchases'] as Map?)?.cast<String, dynamic>() ??
+        const {},
+  );
+
+  String trendKey(DateTime date) {
+    final local = date.toLocal();
+    if (bucket == 'hourly') {
+      return local.hour.toString().padLeft(2, '0');
+    }
+    if (bucket == 'monthly') {
+      return '${local.year.toString().padLeft(4, '0')}-${local.month.toString().padLeft(2, '0')}';
+    }
+    if (bucket == 'weekly') {
+      final yearStart = DateTime(local.year, 1, 1);
+      final firstMonday = yearStart.add(
+        Duration(days: (8 - yearStart.weekday) % 7),
+      );
+      final week = local.isBefore(firstMonday)
+          ? 0
+          : local.difference(firstMonday).inDays ~/ 7 + 1;
+      return '${local.year}-W${week.toString().padLeft(2, '0')}';
+    }
+    return _localDay(local);
+  }
+
+  Map<String, dynamic> ensure(
+    Map<String, Map<String, dynamic>> rows,
+    String key,
+    Map<String, Object?> values,
+  ) => rows.putIfAbsent(key, () => values);
+
+  for (final value in (report['products'] as List? ?? const [])) {
+    if (value is Map) {
+      final row = Map<String, dynamic>.from(value);
+      products[row['producto']?.toString() ?? 'Producto'] = row;
+    }
+  }
+  for (final value in (report['sales_by_origin'] as List? ?? const [])) {
+    if (value is Map) {
+      final row = Map<String, dynamic>.from(value);
+      origins[row['source']?.toString() ?? 'LOCAL'] = row;
+    }
+  }
+  for (final value in (report['peak_hours'] as List? ?? const [])) {
+    if (value is Map) {
+      final row = Map<String, dynamic>.from(value);
+      hours[row['hora']?.toString() ?? '00'] = row;
+    }
+  }
+  for (final sale in selectedSales) {
+    final total = _asNum(sale['total']).toInt();
+    final cashValue = _asNum(sale['cash']).toInt();
+    final transferValue = _asNum(sale['transfer']).toInt();
+    pendingIncome += total;
+    pendingCash += cashValue;
+    pendingTransfer += transferValue;
+    pendingCost += _asNum(sale['_cost']).toInt();
+    final created = DateTime.tryParse(sale['created_at']?.toString() ?? '') ??
+        DateTime.now();
+    final key = trendKey(created);
+    final trendRow = ensure(trend, key, {
+      'bucket': key,
+      'total': 0,
+      'tickets': 0,
+    });
+    trendRow['total'] = _asNum(trendRow['total']) + total;
+    trendRow['tickets'] = _asNum(trendRow['tickets']) + 1;
+    final method = sale['payment_method']?.toString() ?? 'Otro';
+    final paymentRow = ensure(payments, method, {
+      'method': method,
+      'total': 0,
+      'tickets': 0,
+    });
+    paymentRow['total'] = _asNum(paymentRow['total']) + total;
+    paymentRow['tickets'] = _asNum(paymentRow['tickets']) + 1;
+    final modality = sale['modality']?.toString() == 'DOMICILIO'
+        ? 'DOMICILIO'
+        : 'SIN_DOMICILIO';
+    final modalityRow = ensure(modalities, modality, {
+      'modality': modality,
+      'total': 0,
+      'tickets': 0,
+    });
+    modalityRow['total'] = _asNum(modalityRow['total']) + total;
+    modalityRow['tickets'] = _asNum(modalityRow['tickets']) + 1;
+    final weekday = created.toLocal().weekday % 7;
+    final weekdayRow = ensure(weekdays, '$weekday', {
+      'weekday': weekday,
+      'tickets': 0,
+      'total': 0,
+    });
+    weekdayRow['tickets'] = _asNum(weekdayRow['tickets']) + 1;
+    weekdayRow['total'] = _asNum(weekdayRow['total']) + total;
+    final source = sale['source']?.toString() ?? 'LOCAL';
+    final origin = origins.putIfAbsent(source, () => {
+      'source': source,
+      'total': 0,
+      'tickets': 0,
+    });
+    origin['total'] = _asNum(origin['total']) + total;
+    origin['tickets'] = _asNum(origin['tickets']) + 1;
+    final hour = created.toLocal().hour.toString().padLeft(2, '0');
+    final row = hours.putIfAbsent(hour, () => {'hora': hour, 'ventas': 0});
+    row['ventas'] = _asNum(row['ventas']) + 1;
+    for (final value in (sale['products'] as List? ?? const [])) {
+      if (value is! Map) continue;
+      final name = value['name']?.toString() ?? 'Producto';
+      final quantity = _asNum(value['quantity']).toInt();
+      final lineSales = _asNum(value['price']).toInt() * quantity;
+      final lineCost = _asNum(value['cost_snapshot']) * quantity;
+      final product = products.putIfAbsent(name, () => {
+        'producto': name,
+        'unidades': 0,
+        'ventas': 0,
+        'costo': 0,
+      });
+      product['unidades'] = _asNum(product['unidades']) + quantity;
+      product['ventas'] = _asNum(product['ventas']) + lineSales;
+      product['costo'] = _asNum(product['costo']) + lineCost;
+      final categoryName = value['category']?.toString().trim().isNotEmpty == true
+          ? value['category'].toString()
+          : 'Sin categoría';
+      final category = ensure(categories, categoryName, {
+        'category': categoryName,
+        'units': 0,
+        'total': 0,
+      });
+      category['units'] = _asNum(category['units']) + quantity;
+      category['total'] = _asNum(category['total']) + lineSales;
+      final slowProduct = ensure(slowProducts, name, {
+        'product': name,
+        'category': categoryName,
+        'units': 0,
+      });
+      slowProduct['units'] = _asNum(slowProduct['units']) + quantity;
+    }
+  }
+  var pendingExpenses = 0;
+  for (final event in events) {
+    final date = _localDay(event.createdAt);
+    final payload = _eventPayload(event);
+    if (date.compareTo(start) < 0 || date.compareTo(end) > 0) continue;
+    if (event.eventType == 'cash_movement' &&
+        payload['movement_type'] == 'GASTO') {
+      pendingExpenses += _asNum(payload['amount']).toInt();
+      final method = payload['payment_method']?.toString() ?? 'Efectivo';
+      final row = ensure(expenseMethods, method, {
+        'method': method,
+        'total': 0,
+        'movements': 0,
+      });
+      row['total'] = _asNum(row['total']) + _asNum(payload['amount']);
+      row['movements'] = _asNum(row['movements']) + 1;
+    } else if (event.eventType == 'inventory_purchase') {
+      purchaseSummary['total'] = _asNum(purchaseSummary['total']) +
+          _asNum(payload['total_cost']);
+      purchaseSummary['movements'] = _asNum(purchaseSummary['movements']) + 1;
+    }
+  }
+  final tickets = _asNum(summary['tickets']) + selectedSales.length;
+  final income = _asNum(summary['ingresos']) + pendingIncome;
+  final cost = _asNum(summary['costo']) + pendingCost;
+  final expenses = _asNum(summary['gastos']) + pendingExpenses;
+  summary['tickets'] = tickets;
+  summary['ingresos'] = income;
+  summary['efectivo'] = _asNum(summary['efectivo']) + pendingCash;
+  summary['transferencia'] = _asNum(summary['transferencia']) + pendingTransfer;
+  summary['costo'] = cost;
+  summary['gastos'] = expenses;
+  summary['ticket_promedio'] = tickets == 0 ? 0 : income / tickets;
+  summary['utilidad_bruta'] = income - cost;
+  summary['utilidad_neta'] = income - cost - expenses;
+  report['summary'] = summary;
+  report['_pending_count'] = selectedSales.length + events.where((event) {
+    final date = _localDay(event.createdAt);
+    final payload = _eventPayload(event);
+    return ((event.eventType == 'cash_movement' &&
+                payload['movement_type'] == 'GASTO') ||
+            event.eventType == 'inventory_purchase') &&
+        date.compareTo(start) >= 0 &&
+        date.compareTo(end) <= 0;
+  }).length;
+  report['products'] = products.values.toList()
+    ..sort((a, b) => _asNum(b['unidades']).compareTo(_asNum(a['unidades'])));
+  report['sales_by_origin'] = origins.values.toList();
+  report['peak_hours'] = hours.values.toList()
+    ..sort((a, b) => _asNum(b['ventas']).compareTo(_asNum(a['ventas'])));
+  report['sales_trend'] = trend.values.toList()
+    ..sort((a, b) => a['bucket'].toString().compareTo(b['bucket'].toString()));
+  report['payment_methods'] = payments.values.toList()
+    ..sort((a, b) => _asNum(b['total']).compareTo(_asNum(a['total'])));
+  report['delivery_modes'] = modalities.values.toList();
+  report['peak_weekdays'] = weekdays.values.toList()
+    ..sort((a, b) => _asNum(a['weekday']).compareTo(_asNum(b['weekday'])));
+  report['categories'] = categories.values.toList()
+    ..sort((a, b) => _asNum(b['units']).compareTo(_asNum(a['units'])));
+  report['products_slowest'] = slowProducts.values.toList()
+    ..sort((a, b) => _asNum(a['units']).compareTo(_asNum(b['units'])));
+  report['expenses_by_payment'] = expenseMethods.values.toList();
+  report['inventory_purchases'] = purchaseSummary;
+  return report;
+}
 
 void showActionMessage(
   BuildContext context,
@@ -290,9 +1262,16 @@ class Gate extends StatefulWidget {
 
 class _GateState extends State<Gate> {
   bool? signedIn;
+
+  Future<void> logout() async {
+    await widget.api.logout();
+    if (mounted) setState(() => signedIn = false);
+  }
+
   @override
   void initState() {
     super.initState();
+    widget.api.setSessionExpiredHandler(logout);
     widget.api.token.then((value) {
       if (mounted) setState(() => signedIn = value != null);
     });
@@ -306,7 +1285,7 @@ class _GateState extends State<Gate> {
         ? Shell(
             database: widget.database,
             api: widget.api,
-            onLogout: () => setState(() => signedIn = false),
+            onLogout: logout,
           )
         : Login(
             database: widget.database,
@@ -339,7 +1318,12 @@ class _LoginState extends State<Login> {
     setState(() => busy = true);
     error = null;
     try {
-      final user = await widget.api.login(name.text, pin.text);
+      late final Map<String, dynamic> user;
+      try {
+        user = await widget.api.login(name.text, pin.text);
+      } on NetworkUnavailableException {
+        user = await widget.api.loginOffline(name.text, pin.text);
+      }
       await widget.database
           .into(widget.database.localSettings)
           .insertOnConflictUpdate(
@@ -348,6 +1332,12 @@ class _LoginState extends State<Login> {
               value: user['user_id'].toString(),
             ),
           );
+      if (user['offline'] == true && mounted) {
+        showActionMessage(
+          context,
+          'Acceso local. Las operaciones se sincronizarán al volver la conexión.',
+        );
+      }
       widget.onLogin();
     } catch (e) {
       setState(() => error = e.toString());
@@ -427,7 +1417,7 @@ class _LoginState extends State<Login> {
                     ),
                     const SizedBox(height: 8),
                     const Text(
-                      'Las operaciones quedan guardadas en el teléfono cuando no hay internet.',
+                      'Para entrar sin internet, este usuario debe iniciar sesión en línea una vez en este dispositivo.',
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 12, color: Colors.black54),
                     ),
@@ -459,6 +1449,8 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> {
   late final SyncCoordinator sync = SyncCoordinator(widget.api, widget.database)
     ..start();
+  late Future<Map<String, dynamic>> dashboardFuture;
+  Map<String, dynamic>? dashboardSnapshot;
   int index = 0;
   String role = 'CAJERO';
   bool online = false;
@@ -466,10 +1458,30 @@ class _ShellState extends State<Shell> {
   @override
   void initState() {
     super.initState();
+    dashboardFuture = dashboardWithOfflineCache(widget.api, widget.database);
+    _rememberDashboard(dashboardFuture);
     widget.api.role.then((v) {
-      if (mounted) setState(() => role = v ?? 'CAJERO');
+      if (!mounted) return;
+      setState(() => role = v ?? 'CAJERO');
+      refresh();
     });
     refresh();
+  }
+
+  void _rememberDashboard(Future<Map<String, dynamic>> future) {
+    unawaited(future.then((value) {
+      if (!mounted || !identical(dashboardFuture, future)) return;
+      dashboardSnapshot = value;
+      setState(() {});
+    }).catchError((Object _) {}));
+  }
+
+  void _reloadDashboard() {
+    final future = dashboardWithOfflineCache(widget.api, widget.database);
+    setState(() {
+      dashboardFuture = future;
+    });
+    _rememberDashboard(future);
   }
 
   Future<void> refresh() async {
@@ -487,6 +1499,7 @@ class _ShellState extends State<Shell> {
           online = false;
           refreshError = error.toString();
         });
+        _reloadDashboard();
       }
       return;
     }
@@ -496,6 +1509,10 @@ class _ShellState extends State<Shell> {
       await sync.syncNow();
       section = 'caja compartida';
       final dashboard = await widget.api.dashboard();
+      await widget.database.saveLocalJson('dashboard_${role}', {
+        'saved_at': DateTime.now().toUtc().toIso8601String(),
+        'data': dashboard,
+      });
       await widget.database.cacheSharedShift(
         dashboard['open_shift'] as Map<String, dynamic>?,
       );
@@ -503,7 +1520,41 @@ class _ShellState extends State<Shell> {
       await widget.database.cacheCatalog(await widget.api.catalog());
       section = 'inventario';
       await widget.database.cacheIngredients(await widget.api.inventory());
-      if (mounted) setState(() => refreshError = null);
+      if (role == 'ADMIN') {
+        section = 'reportes';
+        final now = DateTime.now();
+        final first = now.subtract(const Duration(days: 6));
+        String date(DateTime value) =>
+            '${value.year.toString().padLeft(4, '0')}-${value.month.toString().padLeft(2, '0')}-${value.day.toString().padLeft(2, '0')}';
+        final report = await widget.api.reports(
+          start: date(first),
+          end: date(now),
+        );
+        await widget.database.saveLocalJson(
+          'report_${await widget.api.userId ?? 'user'}_${date(first)}_${date(now)}',
+          {
+            'saved_at': DateTime.now().toUtc().toIso8601String(),
+            'data': report,
+          },
+        );
+      }
+      section = 'historial de ventas';
+      final history = await widget.api.salesHistory();
+      await widget.database.saveLocalJson(
+        'sales_history_${await widget.api.userId ?? 'user'}',
+        {
+          'saved_at': DateTime.now().toUtc().toIso8601String(),
+          'rows': history,
+        },
+      );
+      if (role == 'ADMIN') {
+        section = 'pedidos';
+        await widget.database.saveOrders(await widget.api.orders());
+      }
+      if (mounted) {
+        setState(() => refreshError = null);
+        _reloadDashboard();
+      }
     } catch (error) {
       if (mounted) {
         setState(() {
@@ -511,6 +1562,7 @@ class _ShellState extends State<Shell> {
           refreshError =
               'Worker conectado; no se pudo actualizar $section: $error';
         });
+        _reloadDashboard();
       }
     }
   }
@@ -532,6 +1584,8 @@ class _ShellState extends State<Shell> {
         online: online,
         refreshError: refreshError,
         onRefresh: refresh,
+        dashboardFuture: dashboardFuture,
+        dashboardSnapshot: dashboardSnapshot,
       ),
       Reports(api: widget.api, database: widget.database, sync: sync, role: role),
       Cash(
@@ -557,7 +1611,14 @@ class _ShellState extends State<Shell> {
       body: pages[index],
       bottomNavigationBar: NavigationBar(
         selectedIndex: index,
-        onDestinationSelected: (i) => setState(() => index = i),
+        onDestinationSelected: (i) {
+          setState(() => index = i);
+          unawaited(sync.syncNow().then((_) {
+            if (i == 0 && mounted) _reloadDashboard();
+          }).catchError((Object _) {
+            if (i == 0 && mounted) _reloadDashboard();
+          }));
+        },
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.space_dashboard_outlined),
@@ -591,6 +1652,8 @@ class Home extends StatelessWidget {
     required this.online,
     required this.refreshError,
     required this.onRefresh,
+    required this.dashboardFuture,
+    required this.dashboardSnapshot,
   });
   final PosDatabase database;
   final ApiClient api;
@@ -599,6 +1662,8 @@ class Home extends StatelessWidget {
   final bool online;
   final String? refreshError;
   final Future<void> Function() onRefresh;
+  final Future<Map<String, dynamic>> dashboardFuture;
+  final Map<String, dynamic>? dashboardSnapshot;
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
@@ -637,7 +1702,7 @@ class Home extends StatelessWidget {
               ),
             ),
           Text(
-            role == 'ADMIN' ? 'Resumen de hoy' : 'Resumen de tu turno',
+            role == 'ADMIN' ? 'Resumen de hoy' : 'Registro de ventas',
             style: Theme.of(
               context,
             ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
@@ -662,8 +1727,9 @@ class Home extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 10),
-          FutureBuilder<Map<String, dynamic>>(
-            future: api.dashboard(),
+          if (role == 'ADMIN') FutureBuilder<Map<String, dynamic>>(
+            future: dashboardFuture,
+            initialData: dashboardSnapshot,
             builder: (context, s) {
               final income =
                   s.data?['income'] as Map<String, dynamic>? ?? const {};
@@ -675,8 +1741,6 @@ class Home extends StatelessWidget {
                   num.tryParse((shift?['ventas_transferencia'] ?? 0).toString()) ?? 0;
               final alerts =
                   s.data?['alerts'] as List<dynamic>? ?? const <dynamic>[];
-              final salesByOrigin =
-                  s.data?['sales_by_origin'] as List<dynamic>? ?? const [];
               return Column(
                 children: [
                   GridView.count(
@@ -713,51 +1777,6 @@ class Home extends StatelessWidget {
                       ),
                     ],
                   ),
-                  if (isAdmin && salesByOrigin.isNotEmpty)
-                    Card(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              'Ventas de hoy por origen',
-                              style: TextStyle(fontWeight: FontWeight.w700),
-                            ),
-                            const SizedBox(height: 5),
-                            ...salesByOrigin.map((value) {
-                              final row = value as Map<String, dynamic>;
-                              final source = row['source']?.toString();
-                              return Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 3,
-                                ),
-                                child: Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    Text(
-                                      source == 'WHATSAPP'
-                                          ? 'WhatsApp'
-                                          : 'Local',
-                                    ),
-                                    Text(
-                                      '${row['tickets'] ?? 0} ventas · ${cash(row['total'])}',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            }),
-                          ],
-                        ),
-                      ),
-                    ),
                   if (alerts.isNotEmpty)
                     Card(
                       color: const Color(0xFFFFF1E8),
@@ -785,7 +1804,7 @@ class Home extends StatelessWidget {
             },
           ),
           const SizedBox(height: 10),
-          StreamBuilder<int>(
+          if (role == 'ADMIN') StreamBuilder<int>(
             stream: database.watchPendingCount(),
             builder: (context, s) => Card(
               child: ListTile(
@@ -805,7 +1824,7 @@ class Home extends StatelessWidget {
               ),
             ),
           ),
-          StreamBuilder<List<SyncOutboxData>>(
+          if (role == 'ADMIN') StreamBuilder<List<SyncOutboxData>>(
             stream: database.watchSyncErrors(),
             builder: (context, s) {
               final errors = s.data ?? const <SyncOutboxData>[];
@@ -840,11 +1859,11 @@ class Home extends StatelessWidget {
               child: ListTile(
                 leading: const Icon(Icons.point_of_sale, color: green),
                 title: Text(s.data == null ? 'Turno cerrado' : 'Turno abierto'),
-                subtitle: Text(
-                  s.data == null
-                      ? 'Abre caja en la pestaña Caja.'
-                      : 'Base: ' + cash(s.data!.openingCash),
-                ),
+                subtitle: Text(s.data == null
+                    ? 'No hay un turno abierto.'
+                    : role == 'ADMIN'
+                        ? 'Base: ${cash(s.data!.openingCash)}'
+                        : 'Puedes registrar ventas en el turno abierto.'),
               ),
             ),
           ),
@@ -937,77 +1956,47 @@ class Orders extends StatelessWidget {
       );
       return;
     }
-    if (order.source == 'LOCAL') {
-      final payment = await showDialog<Map<String, int>>(
-        context: context,
-        builder: (context) => PaymentDialog(total: order.total),
-      );
-      if (payment == null) return;
-      final eventId = await database.recordLocalDelivery(
-        orderId: order.orderId,
-        shiftId: shift.shiftId,
-        cash: payment['cash']!,
-        transfer: payment['transfer']!,
-      );
-      await sync.syncNow();
-      await onRefresh();
-      final event = await database.syncEvent(eventId);
-      if (context.mounted) {
-        showActionMessage(
-          context,
-          event?.syncedAt != null
-              ? 'Pedido local entregado y registrado en Ventas.'
-              : 'Entrega guardada; falta sincronizar: ${event?.lastError ?? 'sin conexión'}',
-          error: event?.syncedAt == null,
-        );
-      }
-      return;
-    }
-    final eventId = await database.recordWhatsappDelivery(
-      orderId: order.orderId,
-      shiftId: shift.shiftId,
-    );
-    await sync.syncNow();
-    final syncEvent = await database.syncEvent(eventId);
-    Map<String, dynamic> syncResult = const {};
-    try {
-      if (syncEvent?.serverResultJson != null) {
-        syncResult =
-            jsonDecode(syncEvent!.serverResultJson!) as Map<String, dynamic>;
-      }
-    } catch (_) {}
-    await onRefresh();
-    final messageError =
-        syncResult['message_error']?.toString() ??
-        'revisa el token o la ventana de 24 horas.';
-    if (context.mounted) {
-      final sent =
-          syncEvent?.syncedAt != null && syncResult['message_sent'] == true;
+    if (order.source != 'LOCAL') {
       showActionMessage(
         context,
-        sent
-            ? 'Pedido entregado y mensaje enviado por WhatsApp.'
-            : syncEvent?.syncedAt != null
-            ? 'Pedido entregado, pero WhatsApp no pudo enviar el mensaje: $messageError'
-            : syncEvent?.lastError != null
-            ? 'Entrega guardada; falta sincronizar: ${syncEvent!.lastError}'
-            : 'Entrega guardada. El mensaje se enviará al sincronizar con internet.',
-        error: syncEvent?.syncedAt != null && !sent,
+        'Este pedido no está disponible para entrega desde la aplicación.',
+        error: true,
+      );
+      return;
+    }
+    final payment = await showDialog<Map<String, int>>(
+      context: context,
+      builder: (context) => PaymentDialog(total: order.total),
+    );
+    if (payment == null) return;
+    final eventId = await database.recordLocalDelivery(
+      orderId: order.orderId,
+      shiftId: shift.shiftId,
+      cash: payment['cash']!,
+      transfer: payment['transfer']!,
+    );
+    await sync.syncNow();
+    await onRefresh();
+    final event = await database.syncEvent(eventId);
+    if (context.mounted) {
+      showActionMessage(
+        context,
+        event?.syncedAt != null
+            ? 'Pedido local entregado y registrado en Ventas.'
+            : 'Entrega guardada; falta sincronizar: ${event?.lastError ?? 'sin conexión'}',
+        error: event?.syncedAt == null,
       );
     }
   }
 
   @override
   Widget build(BuildContext context) => DefaultTabController(
-    length: 2,
+    length: 1,
     child: Scaffold(
       appBar: AppBar(
         title: const Text('Pedidos'),
         bottom: const TabBar(
-          tabs: [
-            Tab(text: 'WhatsApp', icon: Icon(Icons.chat_bubble_outline)),
-            Tab(text: 'Local', icon: Icon(Icons.storefront_outlined)),
-          ],
+          tabs: [Tab(text: 'Local', icon: Icon(Icons.storefront_outlined))],
         ),
         actions: [
           IconButton(onPressed: onRefresh, icon: const Icon(Icons.refresh)),
@@ -1017,27 +2006,14 @@ class Orders extends StatelessWidget {
         stream: database.watchOrders(),
         builder: (context, snapshot) {
           final rows = snapshot.data ?? const <CachedOrder>[];
-          return TabBarView(
-            children: [
-              _orderList(
-                context,
-                rows
-                    .where(
-                      (row) =>
-                          row.source == 'WHATSAPP' && row.status != 'ENTREGADO',
-                    )
-                    .toList(),
-              ),
-              _orderList(
-                context,
-                rows
-                    .where(
-                      (row) =>
-                          row.source == 'LOCAL' && row.status != 'ENTREGADO',
-                    )
-                    .toList(),
-              ),
-            ],
+          return _orderList(
+            context,
+            rows
+                .where(
+                  (row) =>
+                      row.source == 'LOCAL' && row.status != 'ENTREGADO',
+                )
+                .toList(),
           );
         },
       ),
@@ -1168,7 +2144,7 @@ class OrderCard extends StatelessWidget {
                   ),
                 ),
                 Text(
-                  '${order.source == 'LOCAL' ? 'LOCAL' : 'WHATSAPP'} · ${order.status}',
+                  'LOCAL · ${order.status}',
                   style: TextStyle(
                     color: color,
                     fontWeight: FontWeight.w800,
@@ -1303,10 +2279,77 @@ class Sale extends StatefulWidget {
 class _SaleState extends State<Sale> {
   final cart = <String, int>{};
   final selectedAdditions = <String, List<Map<String, Object?>>>{};
+  final deliveryFeeController = TextEditingController(
+    text: '$defaultDeliveryFee',
+  );
+  final mixedCashController = TextEditingController();
   String? selectedCategory;
   String? localOrderRequestId;
   String? message;
+  String searchText = '';
+  String modality = 'LOCAL';
+  String paymentMethod = 'Efectivo';
+  late Future<List<CachedSale>> recentSalesFuture;
   bool busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    recentSalesFuture = widget.database.watchSales().first;
+  }
+
+  @override
+  void dispose() {
+    deliveryFeeController.dispose();
+    mixedCashController.dispose();
+    super.dispose();
+  }
+
+  List<CachedProduct> frequentProducts(
+    List<CachedProduct> products,
+    List<CachedSale> sales,
+  ) {
+    final counts = <String, int>{};
+    for (final sale in sales.take(30)) {
+      try {
+        final lines = jsonDecode(sale.productsJson) as List<dynamic>;
+        for (final line in lines.whereType<Map>()) {
+          final id = (line['productId'] ?? line['product_id'])?.toString();
+          final count = int.tryParse('${line['quantity'] ?? 1}') ?? 1;
+          if (id != null) counts[id] = (counts[id] ?? 0) + count;
+        }
+      } catch (_) {}
+    }
+    final byId = {for (final product in products) product.productId: product};
+    final sorted = counts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final frequent = sorted
+        .map((entry) => byId[entry.key])
+        .whereType<CachedProduct>()
+        .take(6)
+        .toList();
+    if (frequent.isNotEmpty) return frequent;
+    return products.take(6).toList();
+  }
+
+  void addProduct(CachedProduct product) => setState(() {
+    cart[product.productId] = (cart[product.productId] ?? 0) + 1;
+    message = null;
+  });
+
+  void syncSaleInBackground(String saleId) {
+    unawaited(() async {
+      try {
+        await widget.sync.syncNow();
+        final event = await widget.database.syncEvent(saleId);
+        if (!mounted || event?.syncedAt == null) return;
+        setState(() {
+          message = 'Venta guardada en el teléfono y sincronizada con D1.';
+        });
+      } catch (_) {}
+    }());
+  }
+
   int unitPrice(CachedProduct product) {
     final additions = selectedAdditions[product.productId] ?? const [];
     if (additions.isEmpty) return product.price;
@@ -1316,11 +2359,11 @@ class _SaleState extends State<Sale> {
   Future<void> addInventoryAddition(CachedProduct product) async {
     final inventory = await widget.database.allCachedIngredients();
     if (!mounted) return;
-    final available = inventory.where((item) => item.quantity > 0).toList();
+    final available = inventory;
     if (available.isEmpty) {
       showActionMessage(
         context,
-        'No hay insumos con existencia para agregar.',
+        'Primero registra los insumos desde Inventario.',
         error: true,
       );
       return;
@@ -1331,7 +2374,6 @@ class _SaleState extends State<Sale> {
         productName: product.name,
         ingredients: available,
         initialFinalPrice: unitPrice(product),
-        productQuantity: cart[product.productId] ?? 1,
       ),
     );
     if (result == null || !mounted) return;
@@ -1387,17 +2429,35 @@ class _SaleState extends State<Sale> {
     final subtotal = products
         .where((p) => cart.containsKey(p.productId))
         .fold<int>(0, (n, p) => n + unitPrice(p) * cart[p.productId]!);
-    final options = await showDialog<Map<String, Object?>>(
-      context: context,
-      builder: (context) => const SaleOptionsDialog(),
-    );
-    if (!mounted || options == null) return;
-    final total = subtotal + (options['delivery_fee'] as int? ?? 0);
-    final payment = await showDialog<Map<String, int>>(
-      context: context,
-      builder: (context) => PaymentDialog(total: total),
-    );
-    if (!mounted || payment == null) return;
+    final deliveryFee = modality == 'DOMICILIO'
+        ? int.tryParse(deliveryFeeController.text.trim()) ?? defaultDeliveryFee
+        : 0;
+    if (modality == 'DOMICILIO' && deliveryFee < 0) {
+      setState(() => message = 'Revisa la tarifa del domicilio.');
+      return;
+    }
+    final fee = deliveryFee;
+    final total = subtotal + fee;
+    final cashPart = paymentMethod == 'Efectivo'
+        ? total
+        : paymentMethod == 'Transferencia'
+        ? 0
+        : int.tryParse(mixedCashController.text.trim());
+    if (cashPart == null || cashPart < 0 || cashPart > total) {
+      setState(() => message = 'Revisa cuánto se pagó en efectivo.');
+      return;
+    }
+    final payment = <String, int>{
+      'cash': cashPart,
+      'transfer': total - cashPart,
+    };
+    final options = <String, Object?>{
+      'source': 'LOCAL',
+      'modality': modality,
+      'customer': '',
+      'address': '',
+      'delivery_fee': fee,
+    };
     setState(() => busy = true);
     try {
       final saleId = await widget.database.recordSale(
@@ -1423,16 +2483,14 @@ class _SaleState extends State<Sale> {
       );
       cart.clear();
       selectedAdditions.clear();
-      await widget.sync.syncNow();
-      final syncEvent = await widget.database.syncEvent(saleId);
-      await widget.onSaleSaved?.call();
-      setState(
-        () => message = syncEvent?.syncedAt != null
-            ? 'Venta guardada y sincronizada con D1.'
-            : syncEvent?.lastError != null
-            ? 'Venta guardada en el teléfono; D1 respondió: ${syncEvent!.lastError}'
-            : 'Venta guardada en el teléfono y pendiente de sincronizar.',
-      );
+      setState(() {
+        recentSalesFuture = widget.database.watchSales().first;
+        mixedCashController.clear();
+        message = 'Venta guardada en el teléfono. Sincronizará en segundo plano.';
+      });
+      syncSaleInBackground(saleId);
+      final onSaleSaved = widget.onSaleSaved;
+      if (onSaleSaved != null) unawaited(onSaleSaved());
     } catch (e) {
       setState(() => message = e.toString());
     } finally {
@@ -1462,18 +2520,25 @@ class _SaleState extends State<Sale> {
                 .toSet()
                 .toList()
               ..sort();
-        final visibleProducts = selectedCategory == null
-            ? saleProducts
-            : saleProducts
-                  .where((p) => p.category == selectedCategory)
-                  .toList();
+        final visibleProducts = saleProducts.where((p) {
+          final matchesCategory =
+              selectedCategory == null || p.category == selectedCategory;
+          final matchesSearch =
+              searchText.isEmpty ||
+              p.name.toLowerCase().contains(searchText.toLowerCase());
+          return matchesCategory && matchesSearch;
+        }).toList();
         if (selectedCategory != null &&
             !categories.contains(selectedCategory)) {
           selectedCategory = null;
         }
-        final total = saleProducts
+        final subtotal = saleProducts
             .where((p) => cart.containsKey(p.productId))
             .fold<int>(0, (n, p) => n + unitPrice(p) * cart[p.productId]!);
+        final deliveryFee = modality == 'DOMICILIO'
+            ? int.tryParse(deliveryFeeController.text) ?? defaultDeliveryFee
+            : 0;
+        final total = subtotal + deliveryFee;
         return Column(
           children: [
             if (message != null)
@@ -1488,6 +2553,61 @@ class _SaleState extends State<Sale> {
                   ),
                 ),
               ),
+            if (!widget.asOrder)
+              FutureBuilder<List<CachedSale>>(
+                future: recentSalesFuture,
+                builder: (context, salesSnapshot) {
+                  final frequent = frequentProducts(
+                    saleProducts,
+                    salesSnapshot.data ?? const <CachedSale>[],
+                  );
+                  if (frequent.isEmpty) return const SizedBox.shrink();
+                  return SizedBox(
+                    height: 58,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      children: [
+                        Padding(
+                          padding: EdgeInsets.only(right: 8, top: 10),
+                          child: Text(
+                            salesSnapshot.data?.isNotEmpty == true
+                                ? 'Más vendidos'
+                                : 'Acceso rápido',
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                        ...frequent.map((product) => Padding(
+                          padding: const EdgeInsets.only(right: 7),
+                          child: ActionChip(
+                            avatar: const Icon(Icons.add, size: 17),
+                            label: Text('${product.name} · ${cash(product.price)}'),
+                            onPressed: () => addProduct(product),
+                          ),
+                        )),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
+              child: TextField(
+                onChanged: (value) => setState(() => searchText = value.trim()),
+                decoration: InputDecoration(
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search),
+                  hintText: 'Buscar producto',
+                  suffixIcon: searchText.isEmpty
+                      ? null
+                      : IconButton(
+                          onPressed: () => setState(() => searchText = ''),
+                          icon: const Icon(Icons.close),
+                        ),
+                  border: const OutlineInputBorder(),
+                ),
+              ),
+            ),
             if (categories.length > 1)
               SizedBox(
                 height: 52,
@@ -1596,6 +2716,138 @@ class _SaleState extends State<Sale> {
                       },
                     ),
             ),
+            if (!widget.asOrder)
+              Card(
+                margin: const EdgeInsets.fromLTRB(10, 8, 10, 4),
+                color: const Color(0xFFE8F2EE),
+                elevation: 2,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  side: const BorderSide(color: Color(0xFF8AB5A5), width: 1.2),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 210),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                      const Row(
+                        children: [
+                          Icon(Icons.tune, color: green, size: 19),
+                          SizedBox(width: 8),
+                          Text(
+                            'Entrega y pago',
+                            style: TextStyle(
+                              color: green,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      DropdownButtonFormField<String>(
+                        value: paymentMethod,
+                        isDense: true,
+                        decoration: const InputDecoration(
+                          labelText: 'Forma de pago',
+                          filled: true,
+                          fillColor: Colors.white,
+                          contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          border: OutlineInputBorder(),
+                        ),
+                        items: const [
+                          DropdownMenuItem(value: 'Efectivo', child: Text('Efectivo')),
+                          DropdownMenuItem(value: 'Transferencia', child: Text('Transferencia')),
+                          DropdownMenuItem(value: 'Mixto', child: Text('Mixto')),
+                        ],
+                        onChanged: (value) => setState(() => paymentMethod = value ?? 'Efectivo'),
+                      ),
+                      if (paymentMethod == 'Mixto')
+                        TextField(
+                          controller: mixedCashController,
+                          onChanged: (_) => setState(() {}),
+                          keyboardType: TextInputType.number,
+                          decoration: InputDecoration(
+                            isDense: true,
+                            labelText: 'Parte en efectivo',
+                            filled: true,
+                            fillColor: Colors.white,
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            border: const OutlineInputBorder(),
+                            helperText: 'Transferencia: ${cash((total - (int.tryParse(mixedCashController.text) ?? 0)).clamp(0, total))}',
+                          ),
+                        ),
+                      SwitchListTile(
+                        dense: true,
+                        visualDensity: VisualDensity.compact,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text(
+                          '¿Es domicilio?',
+                          style: TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        value: modality == 'DOMICILIO',
+                        onChanged: (value) => setState(
+                          () => modality = value ? 'DOMICILIO' : 'LOCAL',
+                        ),
+                      ),
+                      if (modality == 'DOMICILIO') ...[
+                        TextField(
+                          controller: deliveryFeeController,
+                          onChanged: (_) => setState(() {}),
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            isDense: true,
+                            labelText: 'Tarifa de domicilio',
+                            prefixText: '\$ ',
+                            filled: true,
+                            fillColor: Colors.white,
+                            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            border: OutlineInputBorder(),
+                          ),
+                        ),
+                      ],
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text('Total', style: TextStyle(fontWeight: FontWeight.w700)),
+                            Text(cash(total), style: const TextStyle(fontWeight: FontWeight.w800, color: green)),
+                          ],
+                        ),
+                      ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            if (!widget.asOrder)
+              StreamBuilder<int>(
+                stream: widget.database.watchPendingCount(),
+                builder: (context, pending) => Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+                  child: Row(
+                    children: [
+                      Icon(
+                        (pending.data ?? 0) == 0 ? Icons.cloud_done : Icons.cloud_upload_outlined,
+                        size: 17,
+                        color: (pending.data ?? 0) == 0 ? green : orange,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          (pending.data ?? 0) == 0
+                              ? 'Datos locales sincronizados'
+                              : '${pending.data} operaciones guardadas aquí; se sincronizan en segundo plano',
+                          style: const TextStyle(fontSize: 11, color: Colors.black54),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             SafeArea(
               top: false,
               child: Padding(
@@ -1630,13 +2882,11 @@ class InventoryAdditionDialog extends StatefulWidget {
     required this.productName,
     required this.ingredients,
     required this.initialFinalPrice,
-    required this.productQuantity,
   });
 
   final String productName;
   final List<CachedIngredient> ingredients;
   final int initialFinalPrice;
-  final int productQuantity;
 
   @override
   State<InventoryAdditionDialog> createState() =>
@@ -1667,12 +2917,11 @@ class _InventoryAdditionDialogState extends State<InventoryAdditionDialog> {
     if (selected.isEmpty ||
         amount == null ||
         amount <= 0 ||
-        amount * widget.productQuantity > selected.first.quantity ||
         (selected.first.unit == 'UNIDAD' && amount % 1 != 0) ||
         finalPrice == null ||
         finalPrice < 0) {
       setState(
-        () => error = 'Revisa la cantidad disponible y el precio final.',
+        () => error = 'Revisa la cantidad y el precio final.',
       );
       return;
     }
@@ -1711,9 +2960,7 @@ class _InventoryAdditionDialogState extends State<InventoryAdditionDialog> {
               final item = widget.ingredients
                   .where((ingredient) => ingredient.ingredientId == value)
                   .first;
-              quantity.text = item.quantity < 1
-                  ? item.quantity.toString()
-                  : '1';
+              quantity.text = '1';
               error = null;
             }),
           ),
@@ -1827,101 +3074,6 @@ class _LocalOrderDetailsDialogState extends State<LocalOrderDetailsDialog> {
           'modality': modality,
         }),
         child: const Text('Guardar pedido'),
-      ),
-    ],
-  );
-}
-
-class SaleOptionsDialog extends StatefulWidget {
-  const SaleOptionsDialog({super.key});
-  @override
-  State<SaleOptionsDialog> createState() => _SaleOptionsDialogState();
-}
-
-class _SaleOptionsDialogState extends State<SaleOptionsDialog> {
-  String source = 'LOCAL';
-  String modality = 'LOCAL';
-  final customer = TextEditingController(),
-      address = TextEditingController(),
-      fee = TextEditingController(text: '0');
-  @override
-  void dispose() {
-    customer.dispose();
-    address.dispose();
-    fee.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Entrega del pedido'),
-    content: SingleChildScrollView(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          DropdownButtonFormField<String>(
-            value: source,
-            decoration: const InputDecoration(labelText: 'Origen de la venta'),
-            items: const [
-              DropdownMenuItem(
-                value: 'LOCAL',
-                child: Text('Pedido en el local'),
-              ),
-              DropdownMenuItem(
-                value: 'WHATSAPP',
-                child: Text('Pedido por WhatsApp'),
-              ),
-            ],
-            onChanged: (v) => setState(() => source = v ?? 'LOCAL'),
-          ),
-          DropdownButtonFormField<String>(
-            value: modality,
-            decoration: const InputDecoration(labelText: 'Modalidad'),
-            items: const [
-              DropdownMenuItem(value: 'LOCAL', child: Text('Consumo en local')),
-              DropdownMenuItem(value: 'LLEVAR', child: Text('Para llevar')),
-              DropdownMenuItem(value: 'DOMICILIO', child: Text('Domicilio')),
-            ],
-            onChanged: (v) => setState(() => modality = v ?? 'LOCAL'),
-          ),
-          TextField(
-            controller: customer,
-            decoration: const InputDecoration(labelText: 'Nombre (opcional)'),
-          ),
-          if (modality == 'DOMICILIO') ...[
-            TextField(
-              controller: address,
-              decoration: const InputDecoration(labelText: 'Dirección'),
-            ),
-            TextField(
-              controller: fee,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(
-                labelText: 'Tarifa de domicilio',
-              ),
-            ),
-          ],
-        ],
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Volver'),
-      ),
-      FilledButton(
-        onPressed: () {
-          final amount = int.tryParse(fee.text) ?? 0;
-          if (modality == 'DOMICILIO' && address.text.trim().isEmpty) return;
-          Navigator.pop(context, <String, Object?>{
-            'source': source,
-            'modality': modality,
-            'customer': customer.text.trim(),
-            'address': address.text.trim(),
-            'delivery_fee': modality == 'DOMICILIO' ? amount : 0,
-          });
-        },
-        child: const Text('Continuar'),
       ),
     ],
   );
@@ -2130,7 +3282,7 @@ class _CashState extends State<Cash> {
   @override
   void initState() {
     super.initState();
-    dashboardFuture = widget.api.dashboard();
+    dashboardFuture = dashboardWithOfflineCache(widget.api, widget.database);
     widget.api.userId.then((id) {
       if (!mounted) return;
       if (widget.isActive) {
@@ -2143,7 +3295,7 @@ class _CashState extends State<Cash> {
   }
 
   Future<Map<String, dynamic>> loadSharedDashboard() async {
-    final data = await widget.api.dashboard();
+    final data = await dashboardWithOfflineCache(widget.api, widget.database);
     await widget.database.cacheSharedShift(
       data['open_shift'] as Map<String, dynamic>?,
     );
@@ -2157,7 +3309,9 @@ class _CashState extends State<Cash> {
     if (!widget.isActive) return;
     dashboardRefreshTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       if (mounted) {
-        setState(() => dashboardFuture = loadSharedDashboard());
+        setState(() {
+          dashboardFuture = loadSharedDashboard();
+        });
       }
     });
   }
@@ -2304,7 +3458,9 @@ class _CashState extends State<Cash> {
       actions: [
         IconButton(
           tooltip: 'Actualizar cajas',
-          onPressed: () => setState(() => dashboardFuture = loadSharedDashboard()),
+          onPressed: () => setState(() {
+            dashboardFuture = loadSharedDashboard();
+          }),
           icon: const Icon(Icons.refresh),
         ),
       ],
@@ -2313,6 +3469,45 @@ class _CashState extends State<Cash> {
       future: widget.database.getOpenShift(),
       builder: (context, s) {
         final shift = s.data;
+        if (widget.role != 'ADMIN') {
+          return FutureBuilder<Map<String, dynamic>>(
+            future: dashboardFuture,
+            builder: (context, dashboard) {
+              final remoteShift = dashboard.data?['open_shift'] as Map<String, dynamic>?;
+              final open = shift != null || remoteShift != null;
+              final owner = remoteShift?['owner_name']?.toString();
+              return ListView(
+                padding: const EdgeInsets.all(14),
+                children: [
+                  Card(
+                    child: ListTile(
+                      leading: Icon(
+                        open ? Icons.lock_open : Icons.lock_outline,
+                        color: open ? green : orange,
+                      ),
+                      title: Text(open ? 'Turno abierto' : 'No hay turno abierto'),
+                      subtitle: Text(
+                        open
+                            ? owner == null || owner.isEmpty
+                                ? 'Puedes registrar ventas en la caja compartida.'
+                                : 'Abierto por $owner. Puedes registrar ventas en esta caja.'
+                            : 'Solicita al administrador que abra el turno para registrar ventas.',
+                      ),
+                    ),
+                  ),
+                  if (dashboard.hasError)
+                    const Card(
+                      child: ListTile(
+                        leading: Icon(Icons.cloud_off, color: orange),
+                        title: Text('Estado guardado en este teléfono'),
+                        subtitle: Text('Se actualizará al recuperar la conexión.'),
+                      ),
+                    ),
+                ],
+              );
+            },
+          );
+        }
         return ListView(
           padding: const EdgeInsets.all(14),
           children: [
@@ -2605,17 +3800,17 @@ class More extends StatelessWidget {
           ),
         ),
         ListTileCard(
-          title: 'Inventario',
-          subtitle: 'Existencias, compras, mermas y ajustes',
-          icon: Icons.inventory_2,
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) =>
-                  Inventory(database: database, role: role, sync: sync),
+            title: 'Inventario',
+            subtitle: 'Existencias, compras, mermas y ajustes',
+            icon: Icons.inventory_2,
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) =>
+                    Inventory(database: database, role: role, sync: sync),
+              ),
             ),
           ),
-        ),
         if (role == 'ADMIN')
           ListTileCard(
             title: 'Administración',
@@ -2654,12 +3849,28 @@ class More extends StatelessWidget {
               ),
             ),
           ),
-        ListTileCard(
-          title: 'Actualizar datos',
-          subtitle: 'Catálogo, pedidos e inventario',
-          icon: Icons.refresh,
-          onTap: onRefresh,
-        ),
+        if (role == 'ADMIN')
+          ListTileCard(
+            title: 'Estadísticas',
+            subtitle: 'Evolución, productos y períodos',
+            icon: Icons.bar_chart,
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => StatisticsDashboard(
+                  api: api,
+                  database: database,
+                ),
+              ),
+            ),
+          ),
+        if (role == 'ADMIN')
+          ListTileCard(
+            title: 'Actualizar datos',
+            subtitle: 'Catálogo, pedidos e inventario',
+            icon: Icons.refresh,
+            onTap: onRefresh,
+          ),
         OutlinedButton.icon(
           onPressed: onLogout,
           icon: const Icon(Icons.logout),
@@ -2703,14 +3914,16 @@ class _InventoryState extends State<Inventory> {
     final quantity = double.tryParse(values[0]);
     final note = values[2].trim();
     final totalCost = double.tryParse(values[1]) ?? 0;
+    final purchase = type == 'inventory_purchase';
     if (quantity == null ||
         quantity == 0 ||
-        note.isEmpty ||
-        (type == 'inventory_purchase' &&
-            (totalCost <= 0 || totalCost % 1 != 0))) {
+        (!purchase && note.isEmpty) ||
+        (purchase && (totalCost <= 0 || totalCost % 1 != 0))) {
       showActionMessage(
         context,
-        'Revisa cantidad, costo y motivo.',
+        purchase
+            ? 'Revisa la cantidad y el costo de la compra.'
+            : 'Revisa la cantidad y el motivo.',
         error: true,
       );
       return;
@@ -2768,7 +3981,7 @@ class _InventoryState extends State<Inventory> {
                   'Disponible: ${item.quantity} ${item.unit}\n'
                   'Mínimo: ${item.minimum} ${item.unit}',
                 ),
-                trailing: widget.role == 'ADMIN'
+                trailing: widget.role == 'ADMIN' || widget.role == 'CAJERO'
                     ? PopupMenuButton<String>(
                         onSelected: (v) => movement(item, v),
                         itemBuilder: (_) => const [
@@ -2899,10 +4112,11 @@ class _InventoryMovementDialogState extends State<InventoryMovementDialog> {
                 ),
               ),
           ],
-          TextField(
-            controller: reason,
-            decoration: const InputDecoration(labelText: 'Motivo obligatorio'),
-          ),
+          if (widget.type != 'inventory_purchase')
+            TextField(
+              controller: reason,
+              decoration: const InputDecoration(labelText: 'Motivo obligatorio'),
+            ),
         ],
       ),
     ),
@@ -2950,9 +4164,18 @@ class AdminPage extends StatelessWidget {
         ),
         ListTileCard(
           title: 'Crear producto',
-          subtitle: 'Nombre, categoría y precio',
+          subtitle: 'Nombre, categoría existente y precio',
           icon: Icons.add_box,
           onTap: () => productDialog(context, api, onRefresh),
+        ),
+        ListTileCard(
+          title: 'Categorías de productos',
+          subtitle: 'Crear categorías para organizar el catálogo',
+          icon: Icons.category_outlined,
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => CategoryManagement(api: api)),
+          ),
         ),
         ListTileCard(
           title: 'Editar o activar productos',
@@ -2961,7 +4184,25 @@ class AdminPage extends StatelessWidget {
           onTap: () => Navigator.push(
             context,
             MaterialPageRoute(
-              builder: (_) => ProductManagement(api: api, onRefresh: onRefresh),
+              builder: (_) => ProductManagement(
+                api: api,
+                database: database,
+                onRefresh: onRefresh,
+              ),
+            ),
+          ),
+        ),
+        ListTileCard(
+          title: 'Vender insumos como productos',
+          subtitle: 'Gaseosas y otros artículos por unidad',
+          icon: Icons.sell_outlined,
+          onTap: () => Navigator.push(
+            context,
+            MaterialPageRoute(
+              builder: (_) => SellableIngredientsPage(
+                api: api,
+                onRefresh: onRefresh,
+              ),
             ),
           ),
         ),
@@ -2994,17 +4235,6 @@ class AdminPage extends StatelessWidget {
           ),
         ),
         ListTileCard(
-          title: 'Configurar adiciones desde insumos',
-          subtitle: 'Elige el insumo, el precio extra y los productos',
-          icon: Icons.add_circle_outline,
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) => ModifierPage(database: database, api: api),
-            ),
-          ),
-        ),
-        ListTileCard(
           title: 'Crear cajero',
           subtitle: 'Usuario y PIN de 4 a 8 dígitos',
           icon: Icons.person_add,
@@ -3015,10 +4245,267 @@ class AdminPage extends StatelessWidget {
   );
 }
 
-class ProductEditDialog extends StatefulWidget {
-  const ProductEditDialog({super.key, required this.product});
+class SellableIngredientsPage extends StatefulWidget {
+  const SellableIngredientsPage({
+    super.key,
+    required this.api,
+    required this.onRefresh,
+  });
+  final ApiClient api;
+  final Future<void> Function() onRefresh;
 
-  final Map<String, dynamic> product;
+  @override
+  State<SellableIngredientsPage> createState() =>
+      _SellableIngredientsPageState();
+}
+
+class _SellableIngredientsPageState extends State<SellableIngredientsPage> {
+  late Future<List<Map<String, dynamic>>> ingredients =
+      widget.api.sellableIngredients();
+
+  void reload() => setState(() {
+    ingredients = widget.api.sellableIngredients();
+  });
+
+  Future<void> create(Map<String, dynamic> ingredient) async {
+    try {
+      final categories = await widget.api.adminCategories();
+      if (!mounted) return;
+      if (categories.isEmpty) {
+        showActionMessage(
+          context,
+          'Primero crea una categoría de producto.',
+          error: true,
+        );
+        return;
+      }
+      final values = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (_) => SellableIngredientProductDialog(
+          ingredient: ingredient,
+          categories: categories,
+        ),
+      );
+      if (values == null || !mounted) return;
+      await widget.api.createSellableIngredientProduct(
+        ingredientId: ingredient['ingredient_id'].toString(),
+        category: values['category'].toString(),
+        price: (values['price'] as num).toInt(),
+      );
+      if (!mounted) return;
+      reload();
+      await widget.onRefresh();
+      if (mounted) {
+        showActionMessage(
+          context,
+          'Producto creado. Cada venta descontará 1 ${ingredient['unit']} de ${ingredient['ingredient_name']}.',
+        );
+      }
+    } catch (error) {
+      if (mounted) showActionMessage(context, error.toString(), error: true);
+    }
+  }
+
+  Future<void> edit(Map<String, dynamic> ingredient) async {
+    try {
+      final categories = await widget.api.adminCategories();
+      if (!mounted) return;
+      final deleted = ingredient['deleted'] == 1 || ingredient['deleted'] == true;
+      final product = <String, dynamic>{
+        'id': ingredient['product_id'],
+        'name': ingredient['product_name'],
+        'category': ingredient['category'],
+        'description': ingredient['description'] ?? '',
+        'price': ingredient['price'] ?? 0,
+        'active': deleted ? 1 : ingredient['active'],
+      };
+      final values = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (_) => ProductEditDialog(
+          product: product,
+          categories: categories,
+        ),
+      );
+      if (values == null || !mounted) return;
+      await widget.api.createProduct(values);
+      if (!mounted) return;
+      reload();
+      await widget.onRefresh();
+      if (mounted) showActionMessage(context, 'Producto actualizado.');
+    } catch (error) {
+      if (mounted) showActionMessage(context, error.toString(), error: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('Insumos vendibles'),
+      actions: [
+        IconButton(
+          tooltip: 'Actualizar',
+          onPressed: reload,
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+    ),
+    body: FutureBuilder<List<Map<String, dynamic>>>(
+      future: ingredients,
+      builder: (context, state) {
+        if (state.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (state.hasError) return EmptyCard(state.error.toString());
+        final rows = state.data ?? const <Map<String, dynamic>>[];
+        if (rows.isEmpty) return const EmptyCard('No hay insumos registrados.');
+        return ListView(
+          padding: const EdgeInsets.all(12),
+          children: [
+            const Card(
+              child: ListTile(
+                leading: Icon(Icons.info_outline, color: green),
+                title: Text('Un producto por cada insumo vendible'),
+                subtitle: Text(
+                  'Para gaseosas y artículos por unidad. Su receta queda vinculada al mismo insumo del inventario; venderlo descuenta una unidad.',
+                ),
+              ),
+            ),
+            ...rows.map((ingredient) {
+              final sellable = ingredient['unit'] == 'UNIDAD';
+              final linked = ingredient['product_id'] != null;
+              final deleted = ingredient['deleted'] == 1 ||
+                  ingredient['deleted'] == true;
+              final active = ingredient['active'] == 1 ||
+                  ingredient['active'] == true;
+              return Card(
+                child: ListTile(
+                  leading: Icon(
+                    linked && !deleted ? Icons.shopping_bag : Icons.inventory_2,
+                    color: linked && !deleted ? green : Colors.blueGrey,
+                  ),
+                  title: Text(ingredient['ingredient_name'].toString()),
+                  subtitle: Text(
+                    !sellable
+                        ? '${ingredient['unit']} · Se utiliza en recetas'
+                        : linked
+                            ? '${ingredient['product_name']} · ${cash(ingredient['price'])} · ${deleted ? 'Producto eliminado' : active ? 'En catálogo' : 'Desactivado'}'
+                            : 'Disponible: ${ingredient['quantity']} ${ingredient['unit']} · Aún no aparece en ventas',
+                  ),
+                  trailing: sellable
+                      ? IconButton(
+                          tooltip: linked
+                              ? deleted
+                                  ? 'Restaurar producto'
+                                  : 'Editar producto'
+                              : 'Crear producto de venta',
+                          onPressed: () => linked
+                              ? edit(ingredient)
+                              : create(ingredient),
+                          icon: Icon(
+                            linked
+                                ? deleted
+                                    ? Icons.restore
+                                    : Icons.edit
+                                : Icons.add_shopping_cart,
+                          ),
+                        )
+                      : null,
+                ),
+              );
+            }),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+class SellableIngredientProductDialog extends StatefulWidget {
+  const SellableIngredientProductDialog({
+    super.key,
+    required this.ingredient,
+    required this.categories,
+  });
+  final Map<String, dynamic> ingredient;
+  final List<Map<String, dynamic>> categories;
+
+  @override
+  State<SellableIngredientProductDialog> createState() =>
+      _SellableIngredientProductDialogState();
+}
+
+class _SellableIngredientProductDialogState
+    extends State<SellableIngredientProductDialog> {
+  final price = TextEditingController();
+  late String? category = widget.categories.first['name']?.toString();
+
+  @override
+  void dispose() {
+    price.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('Hacer vendible'),
+    content: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.inventory_2, color: green),
+          title: Text(widget.ingredient['ingredient_name'].toString()),
+          subtitle: const Text('La receta consumirá 1 unidad del inventario.'),
+        ),
+        DropdownButtonFormField<String>(
+          value: category,
+          decoration: const InputDecoration(labelText: 'Categoría'),
+          items: widget.categories
+              .map((item) => item['name']?.toString() ?? '')
+              .where((name) => name.isNotEmpty)
+              .map((name) => DropdownMenuItem(value: name, child: Text(name)))
+              .toList(),
+          onChanged: (value) => setState(() => category = value),
+        ),
+        TextField(
+          controller: price,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(labelText: 'Precio de venta'),
+        ),
+      ],
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancelar'),
+      ),
+      FilledButton(
+        onPressed: () {
+          final parsedPrice = int.tryParse(price.text.trim());
+          if (category == null || parsedPrice == null || parsedPrice < 0) {
+            showActionMessage(context, 'Elige categoría y precio.', error: true);
+            return;
+          }
+          Navigator.pop(context, <String, Object?>{
+            'category': category,
+            'price': parsedPrice,
+          });
+        },
+        child: const Text('Crear producto'),
+      ),
+    ],
+  );
+}
+
+class ProductEditDialog extends StatefulWidget {
+  const ProductEditDialog({
+    super.key,
+    required this.product,
+    required this.categories,
+  });
+
+  final Map<String, dynamic>? product;
+  final List<Map<String, dynamic>> categories;
 
   @override
   State<ProductEditDialog> createState() => _ProductEditDialogState();
@@ -3026,23 +4513,38 @@ class ProductEditDialog extends StatefulWidget {
 
 class _ProductEditDialogState extends State<ProductEditDialog> {
   late final name = TextEditingController(
-    text: widget.product['name'].toString(),
-  );
-  late final category = TextEditingController(
-    text: widget.product['category'].toString(),
+    text: widget.product?['name']?.toString() ?? '',
   );
   late final description = TextEditingController(
-    text: widget.product['description'].toString(),
+    text: widget.product?['description']?.toString() ?? '',
   );
   late final price = TextEditingController(
-    text: widget.product['price'].toString(),
+    text: widget.product?['price']?.toString() ?? '',
   );
   final reason = TextEditingController();
+  late String? selectedCategory = widget.product?['category']?.toString() ??
+      (widget.categories.isEmpty
+          ? null
+          : widget.categories.first['name']?.toString());
+
+  bool get isNew => widget.product == null;
+
+  List<String> get categoryNames {
+    final names = widget.categories
+        .map((row) => row['name']?.toString() ?? '')
+        .where((name) => name.isNotEmpty)
+        .toSet()
+        .toList();
+    final current = widget.product?['category']?.toString();
+    if (current != null && current.isNotEmpty && !names.contains(current)) {
+      names.add(current);
+    }
+    return names;
+  }
 
   @override
   void dispose() {
     name.dispose();
-    category.dispose();
     description.dispose();
     price.dispose();
     reason.dispose();
@@ -3052,31 +4554,34 @@ class _ProductEditDialogState extends State<ProductEditDialog> {
   void save() {
     final parsedPrice = int.tryParse(price.text.trim());
     if (name.text.trim().isEmpty ||
-        category.text.trim().isEmpty ||
+        selectedCategory == null ||
         parsedPrice == null ||
-        reason.text.trim().isEmpty) {
+        (!isNew && reason.text.trim().isEmpty)) {
       showActionMessage(
         context,
-        'Completa los datos y el motivo.',
+        isNew
+            ? 'Completa el nombre, la categoría y un precio válido.'
+            : 'Completa los datos y el motivo del cambio.',
         error: true,
       );
       return;
     }
     Navigator.pop(context, <String, Object?>{
-      'id': widget.product['id'],
+      if (!isNew) 'id': widget.product?['id'],
       'name': name.text.trim(),
-      'category': category.text.trim(),
-      'description': description.text.trim(),
+      'category': selectedCategory!,
+      'description': isNew ? '' : description.text.trim(),
       'price': parsedPrice,
-      'active':
-          widget.product['active'] == true || widget.product['active'] == 1,
-      'reason': reason.text.trim(),
+      'active': isNew
+          ? true
+          : widget.product?['active'] == true || widget.product?['active'] == 1,
+      'reason': isNew ? 'Alta de producto' : reason.text.trim(),
     });
   }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Editar producto'),
+    title: Text(isNew ? 'Nuevo producto' : 'Editar producto'),
     content: SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -3085,23 +4590,36 @@ class _ProductEditDialogState extends State<ProductEditDialog> {
             controller: name,
             decoration: const InputDecoration(labelText: 'Nombre'),
           ),
-          TextField(
-            controller: category,
+          DropdownButtonFormField<String>(
+            value: categoryNames.contains(selectedCategory)
+                ? selectedCategory
+                : null,
             decoration: const InputDecoration(labelText: 'Categoría'),
+            items: categoryNames
+                .map((name) => DropdownMenuItem(value: name, child: Text(name)))
+                .toList(),
+            onChanged: (value) => setState(() => selectedCategory = value),
           ),
-          TextField(
-            controller: description,
-            decoration: const InputDecoration(labelText: 'Descripción'),
-          ),
+          if (!isNew)
+            TextField(
+              controller: description,
+              decoration: const InputDecoration(labelText: 'Descripción'),
+            ),
           TextField(
             controller: price,
             keyboardType: TextInputType.number,
             decoration: const InputDecoration(labelText: 'Precio'),
           ),
-          TextField(
-            controller: reason,
-            decoration: const InputDecoration(labelText: 'Motivo del cambio'),
-          ),
+          if (!isNew)
+            TextField(
+              controller: reason,
+              decoration: const InputDecoration(labelText: 'Motivo del cambio'),
+            ),
+          if (categoryNames.isEmpty)
+            const Padding(
+              padding: EdgeInsets.only(top: 8),
+              child: Text('Primero crea una categoría en Administración.'),
+            ),
         ],
       ),
     ),
@@ -3119,9 +4637,11 @@ class ProductManagement extends StatefulWidget {
   const ProductManagement({
     super.key,
     required this.api,
+    required this.database,
     required this.onRefresh,
   });
   final ApiClient api;
+  final PosDatabase database;
   final Future<void> Function() onRefresh;
   @override
   State<ProductManagement> createState() => _ProductManagementState();
@@ -3129,7 +4649,40 @@ class ProductManagement extends StatefulWidget {
 
 class _ProductManagementState extends State<ProductManagement> {
   late Future<List<Map<String, dynamic>>> products = widget.api.adminProducts();
-  void reload() => setState(() => products = widget.api.adminProducts());
+
+  void reload() => setState(() {
+    products = widget.api.adminProducts();
+  });
+
+  Future<void> create() async {
+    try {
+      final choices = await widget.api.adminCategories();
+      if (!mounted) return;
+      if (choices.isEmpty) {
+        showActionMessage(
+          context,
+          'Crea una categoría antes de agregar productos.',
+          error: true,
+        );
+        return;
+      }
+      final values = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (_) => ProductEditDialog(
+          product: null,
+          categories: choices,
+        ),
+      );
+      if (values == null || !mounted) return;
+      await widget.api.createProduct(values);
+      if (!mounted) return;
+      reload();
+      await widget.onRefresh();
+      if (mounted) showActionMessage(context, 'Producto creado.');
+    } catch (error) {
+      if (mounted) showActionMessage(context, error.toString(), error: true);
+    }
+  }
 
   Future<void> pause(Map<String, dynamic> product) async {
     final note = await textInputDialog(
@@ -3160,12 +4713,17 @@ class _ProductManagementState extends State<ProductManagement> {
   }
 
   Future<void> edit(Map<String, dynamic> product) async {
-    final values = await showDialog<Map<String, Object?>>(
-      context: context,
-      builder: (_) => ProductEditDialog(product: product),
-    );
-    if (values == null || !mounted) return;
     try {
+      final choices = await widget.api.adminCategories();
+      if (!mounted) return;
+      final values = await showDialog<Map<String, Object?>>(
+        context: context,
+        builder: (_) => ProductEditDialog(
+          product: product,
+          categories: choices,
+        ),
+      );
+      if (values == null || !mounted) return;
       await widget.api.createProduct(values);
       if (!mounted) return;
       reload();
@@ -3177,9 +4735,61 @@ class _ProductManagementState extends State<ProductManagement> {
     }
   }
 
+  Future<void> remove(Map<String, dynamic> product) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Eliminar producto'),
+        content: Text(
+          '¿Quieres eliminar “${product['name']}”? Desaparecerá de esta lista y del catálogo de ventas. Sus ventas y recetas históricas se conservarán.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Volver'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.api.deleteProduct(product['id'].toString());
+      await widget.database.removeProductFromLocalCatalog(
+        product['id'].toString(),
+      );
+      if (!mounted) return;
+      reload();
+      await widget.onRefresh();
+      if (mounted) showActionMessage(context, 'Producto eliminado del catálogo.');
+    } catch (error) {
+      if (mounted) showActionMessage(context, error.toString(), error: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('Productos')),
+    appBar: AppBar(
+      title: const Text('Productos'),
+      actions: [
+        IconButton(
+          tooltip: 'Administrar categorías',
+          onPressed: () async {
+            await Navigator.push<void>(
+              context,
+              MaterialPageRoute(
+                builder: (_) => CategoryManagement(api: widget.api),
+              ),
+            );
+            if (mounted) reload();
+          },
+          icon: const Icon(Icons.category_outlined),
+        ),
+      ],
+    ),
     body: FutureBuilder<List<Map<String, dynamic>>>(
       future: products,
       builder: (context, s) {
@@ -3197,24 +4807,105 @@ class _ProductManagementState extends State<ProductManagement> {
               child: ListTile(
                 title: Text(product['name'].toString()),
                 subtitle: Text(
-                  '${product['category']} · ${cash(product['price'])} · ${active ? 'Activo' : 'Inactivo'}',
+                  '${product['category']} · ${cash(product['price'])} · ${active ? 'Activo' : 'Retirado del catálogo'}',
                 ),
                 trailing: PopupMenuButton<String>(
-                  onSelected: (value) =>
-                      value == 'edit' ? edit(product) : pause(product),
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'edit', child: Text('Editar')),
-                    PopupMenuItem(
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(value: 'edit', child: Text('Editar')),
+                    const PopupMenuItem(
                       value: 'pause',
                       child: Text('Activar / desactivar'),
                     ),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: Text('Eliminar del catálogo'),
+                    ),
                   ],
+                  onSelected: (value) {
+                    if (value == 'edit') {
+                      edit(product);
+                    } else if (value == 'delete') {
+                      remove(product);
+                    } else {
+                      pause(product);
+                    }
+                  },
                 ),
               ),
             );
           },
         );
       },
+    ),
+    floatingActionButton: FloatingActionButton.extended(
+      onPressed: create,
+      icon: const Icon(Icons.add),
+      label: const Text('Nuevo producto'),
+    ),
+  );
+}
+
+class CategoryManagement extends StatefulWidget {
+  const CategoryManagement({super.key, required this.api});
+  final ApiClient api;
+
+  @override
+  State<CategoryManagement> createState() => _CategoryManagementState();
+}
+
+class _CategoryManagementState extends State<CategoryManagement> {
+  late Future<List<Map<String, dynamic>>> categories =
+      widget.api.adminCategories();
+
+  void reload() => setState(() {
+    categories = widget.api.adminCategories();
+  });
+
+  Future<void> create() async {
+    final name = await textInputDialog(
+      context,
+      title: 'Nueva categoría',
+      label: 'Nombre de la categoría',
+    );
+    if (name == null || name.trim().isEmpty || !mounted) return;
+    try {
+      await widget.api.createCategory(name.trim());
+      if (!mounted) return;
+      reload();
+      showActionMessage(context, 'Categoría creada.');
+    } catch (error) {
+      if (mounted) showActionMessage(context, error.toString(), error: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Categorías')),
+    body: FutureBuilder<List<Map<String, dynamic>>>(
+      future: categories,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) return EmptyCard(snapshot.error.toString());
+        final rows = snapshot.data ?? const <Map<String, dynamic>>[];
+        if (rows.isEmpty) return const EmptyCard('No hay categorías creadas.');
+        return ListView.builder(
+          padding: const EdgeInsets.all(12),
+          itemCount: rows.length,
+          itemBuilder: (context, index) => Card(
+            child: ListTile(
+              leading: const Icon(Icons.category_outlined, color: green),
+              title: Text(rows[index]['name'].toString()),
+            ),
+          ),
+        );
+      },
+    ),
+    floatingActionButton: FloatingActionButton.extended(
+      onPressed: create,
+      icon: const Icon(Icons.add),
+      label: const Text('Nueva categoría'),
     ),
   );
 }
@@ -3464,7 +5155,11 @@ class _RecipeListPageState extends State<RecipeListPage> {
         ),
       ),
     );
-    if (mounted) setState(() => recipes = widget.database.recipeOverview());
+    if (mounted) {
+      setState(() {
+        recipes = widget.database.recipeOverview();
+      });
+    }
   }
 
   @override
@@ -3474,8 +5169,9 @@ class _RecipeListPageState extends State<RecipeListPage> {
       actions: [
         IconButton(
           tooltip: 'Actualizar',
-          onPressed: () =>
-              setState(() => recipes = widget.database.recipeOverview()),
+          onPressed: () => setState(() {
+            recipes = widget.database.recipeOverview();
+          }),
           icon: const Icon(Icons.refresh),
         ),
         IconButton(
@@ -3488,8 +5184,11 @@ class _RecipeListPageState extends State<RecipeListPage> {
                       RecipePage(database: widget.database, api: widget.api),
                 ),
               ).then((_) {
-                if (mounted)
-                  setState(() => recipes = widget.database.recipeOverview());
+                if (mounted) {
+                  setState(() {
+                    recipes = widget.database.recipeOverview();
+                  });
+                }
               }),
           icon: const Icon(Icons.add),
         ),
@@ -3799,25 +5498,25 @@ Future<void> productDialog(
   ApiClient api,
   Future<void> Function() refresh,
 ) async {
-  final values = await showDialog<Map<String, Object?>>(
-    context: context,
-    builder: (_) => const EntryDialog(
-      title: 'Nuevo producto',
-      actionLabel: 'Guardar',
-      fields: [
-        EntryField('name', 'Nombre'),
-        EntryField('category', 'Categoría'),
-        EntryField('price', 'Precio', keyboardType: TextInputType.number),
-      ],
-    ),
-  );
-  if (values == null || !context.mounted) return;
-  final product = <String, Object?>{
-    ...values,
-    'price': int.tryParse(values['price']?.toString() ?? ''),
-    'reason': 'Alta de producto',
-  };
   try {
+    final categories = await api.adminCategories();
+    if (!context.mounted) return;
+    if (categories.isEmpty) {
+      showActionMessage(
+        context,
+        'Crea una categoría antes de agregar productos.',
+        error: true,
+      );
+      return;
+    }
+    final product = await showDialog<Map<String, Object?>>(
+      context: context,
+      builder: (_) => ProductEditDialog(
+        product: null,
+        categories: categories,
+      ),
+    );
+    if (product == null || !context.mounted) return;
     await api.createProduct(product);
     if (context.mounted) await refresh();
   } catch (e) {
@@ -3865,7 +5564,6 @@ class ManualSale extends StatefulWidget {
 
 class _ManualSaleState extends State<ManualSale> {
   final amountController = TextEditingController();
-  String source = 'LOCAL';
   String payment = 'Efectivo';
   bool delivery = false;
   bool busy = false;
@@ -3900,7 +5598,7 @@ class _ManualSaleState extends State<ManualSale> {
         amount: amount,
         cash: cashAmount,
         transfer: amount - cashAmount,
-        source: source,
+        source: 'LOCAL',
         modality: delivery ? 'DOMICILIO' : 'LOCAL',
       );
       try {
@@ -3944,24 +5642,6 @@ class _ManualSaleState extends State<ManualSale> {
           ),
         ),
         const SizedBox(height: 14),
-        DropdownButtonFormField<String>(
-          value: source,
-          decoration: const InputDecoration(
-            labelText: 'Origen de la venta',
-            border: OutlineInputBorder(),
-          ),
-          items: const [
-            DropdownMenuItem(value: 'LOCAL', child: Text('Pedido en el local')),
-            DropdownMenuItem(
-              value: 'WHATSAPP',
-              child: Text('Pedido por WhatsApp'),
-            ),
-          ],
-          onChanged: busy
-              ? null
-              : (value) => setState(() => source = value ?? 'LOCAL'),
-        ),
-        const SizedBox(height: 8),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('Fue domicilio'),
@@ -4046,42 +5726,52 @@ class _ReportsState extends State<Reports> {
   }
 
   Widget buildCashierTurn() => FutureBuilder<Map<String, dynamic>>(
-    future: widget.api.dashboard(),
+    future: dashboardWithOfflineCache(widget.api, widget.database),
     builder: (context, s) {
       if (s.connectionState != ConnectionState.done) {
         return const Center(child: CircularProgressIndicator());
       }
       if (s.hasError) return EmptyCard(s.error.toString());
       final data = s.data ?? const <String, dynamic>{};
-      final summary = data['cash_summary'] as Map<String, dynamic>?;
-      if (summary == null) {
-        return const EmptyCard('No hay un turno abierto. Abre caja para consultar las ventas de tu turno.');
-      }
-      final cashSales = num.tryParse('${summary['ventas_efectivo'] ?? 0}') ?? 0;
-      final transferSales = num.tryParse('${summary['ventas_transferencia'] ?? 0}') ?? 0;
+      final shift = data['open_shift'] as Map<String, dynamic>?;
+      final open = shift != null;
       return ListView(
         padding: const EdgeInsets.all(14),
         children: [
-          Text('Resumen de tu turno', style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
-          const SizedBox(height: 12),
-          GridView.count(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            crossAxisCount: 2,
-            childAspectRatio: 1.45,
-            crossAxisSpacing: 9,
-            mainAxisSpacing: 9,
-            children: [
-              Metric(title: 'Ventas del turno', value: cash(cashSales + transferSales), icon: Icons.payments, color: green),
-              Metric(title: 'Efectivo', value: cash(cashSales), icon: Icons.payments_outlined, color: green),
-              Metric(title: 'Transferencias', value: cash(transferSales), icon: Icons.account_balance, color: Colors.blue),
-              Metric(title: 'Efectivo esperado', value: cash(summary['efectivo_esperado']), icon: Icons.point_of_sale, color: green),
-            ],
+          Card(
+            child: ListTile(
+              leading: Icon(
+                open ? Icons.lock_open : Icons.lock_outline,
+                color: open ? green : orange,
+              ),
+              title: Text(open ? 'Turno abierto' : 'No hay turno abierto'),
+              subtitle: Text(
+                open
+                    ? 'Puedes registrar ventas en la caja compartida.'
+                    : 'Solicita al administrador que abra el turno.',
+              ),
+            ),
           ),
-          Card(child: ListTile(title: const Text('Gastos en efectivo'), trailing: Text(cash(summary['gastos_efectivo'])))),
-          Card(child: ListTile(title: const Text('Gastos por transferencia'), trailing: Text(cash(summary['gastos_transferencia'])))),
-          Card(child: ListTile(title: const Text('Saldo neto por transferencia'), trailing: Text(cash(summary['transferencia_neta'])))),
-          const Card(child: Padding(padding: EdgeInsets.all(12), child: Text('Este resumen corresponde únicamente a tu turno abierto. Los reportes del negocio están disponibles para ADMIN.'))),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.receipt_long, color: green),
+              title: const Text('Historial de ventas'),
+              subtitle: const Text('Consultar y eliminar ventas registradas'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                await Navigator.push<void>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => DeliveredSales(
+                      api: widget.api,
+                      database: widget.database,
+                    ),
+                  ),
+                );
+                if (mounted) setState(() {});
+              },
+            ),
+          ),
         ],
       );
     },
@@ -4120,7 +5810,12 @@ class _ReportsState extends State<Reports> {
       ],
     ),
     body: widget.role != 'ADMIN' ? buildCashierTurn() : FutureBuilder<Map<String, dynamic>>(
-      future: widget.api.reports(start: day(start), end: day(end)),
+      future: reportsWithOfflineCache(
+        api: widget.api,
+        database: widget.database,
+        start: day(start),
+        end: day(end),
+      ),
       builder: (context, s) {
         if (s.connectionState != ConnectionState.done)
           return const Center(child: CircularProgressIndicator());
@@ -4129,12 +5824,30 @@ class _ReportsState extends State<Reports> {
         final summary = data['summary'] as Map<String, dynamic>? ?? const {};
         final products = data['products'] as List<dynamic>? ?? const [];
         final hours = data['peak_hours'] as List<dynamic>? ?? const [];
-        final salesByOrigin =
-            data['sales_by_origin'] as List<dynamic>? ?? const [];
         final closures = data['closures'] as Map<String, dynamic>? ?? const {};
         return ListView(
           padding: const EdgeInsets.all(14),
           children: [
+            if (data['_offline'] == true)
+              const Card(
+                color: Color(0xFFFFF1E8),
+                child: ListTile(
+                  leading: Icon(Icons.cloud_off, color: orange),
+                  title: Text('Reporte calculado con datos locales'),
+                  subtitle: Text('Incluye operaciones pendientes de este teléfono. Los datos recibidos de otros dispositivos pueden estar desactualizados.'),
+                ),
+              ),
+            if (_asNum(data['_pending_count']) > 0)
+              Card(
+                color: const Color(0xFFFFF7E8),
+                child: ListTile(
+                  leading: const Icon(Icons.sync, color: orange),
+                  title: const Text('Incluye operaciones locales'),
+                  subtitle: Text(
+                    '${data['_pending_count']} operaciones aún por sincronizar.',
+                  ),
+                ),
+              ),
             Text(
               '${day(start)} a ${day(end)}',
               style: Theme.of(
@@ -4145,14 +5858,20 @@ class _ReportsState extends State<Reports> {
               child: ListTile(
                 leading: const Icon(Icons.receipt_long, color: green),
                 title: const Text('Historial de ventas'),
-                subtitle: const Text('Ventas confirmadas · WhatsApp y local'),
+                subtitle: const Text('Ventas confirmadas'),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () => Navigator.push<void>(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => DeliveredSales(api: widget.api),
-                  ),
-                ),
+                onTap: () async {
+                  await Navigator.push<void>(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => DeliveredSales(
+                        api: widget.api,
+                        database: widget.database,
+                      ),
+                    ),
+                  );
+                  if (mounted) setState(() {});
+                },
               ),
             ),
             GridView.count(
@@ -4206,35 +5925,6 @@ class _ReportsState extends State<Reports> {
                 trailing: Text(cash(summary['ticket_promedio'])),
               ),
             ),
-            const Card(
-              child: Padding(
-                padding: EdgeInsets.all(12),
-                child: Text(
-                  'Las ventas manuales registran monto, origen, pago y domicilio; no incluyen productos ni costo de recetas.',
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              'Ventas por origen',
-              style: Theme.of(
-                context,
-              ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
-            ),
-            if (salesByOrigin.isEmpty)
-              const EmptyCard('No hay ventas registradas en este período.')
-            else
-              ...salesByOrigin.map((value) {
-                final row = value as Map<String, dynamic>;
-                final source = row['source']?.toString() ?? 'LOCAL';
-                return Card(
-                  child: ListTile(
-                    title: Text(source == 'WHATSAPP' ? 'WhatsApp' : 'Local'),
-                    subtitle: Text('${row['tickets'] ?? 0} ventas'),
-                    trailing: Text(cash(row['total'])),
-                  ),
-                );
-              }),
             const SizedBox(height: 10),
             Text(
               'Productos más vendidos',
@@ -4288,18 +5978,398 @@ class _ReportsState extends State<Reports> {
   );
 }
 
-class DeliveredSales extends StatefulWidget {
-  const DeliveredSales({super.key, required this.api});
+class StatisticsDashboard extends StatefulWidget {
+  const StatisticsDashboard({super.key, required this.api, required this.database});
   final ApiClient api;
+  final PosDatabase database;
+
+  @override
+  State<StatisticsDashboard> createState() => _StatisticsDashboardState();
+}
+
+class _StatisticsDashboardState extends State<StatisticsDashboard> {
+  String bucket = 'daily';
+  DateTime selectedDate = DateTime.now();
+  late Future<Map<String, dynamic>> snapshot;
+
+  @override
+  void initState() {
+    super.initState();
+    snapshot = load();
+  }
+
+  String fmt(DateTime d) =>
+      '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  String get selectedPeriodLabel {
+    const months = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+    if (bucket == 'yearly') return '${selectedDate.year}';
+    if (bucket == 'monthly') return '${months[selectedDate.month - 1]} ${selectedDate.year}';
+    if (bucket == 'weekly') {
+      final monday = selectedDate.subtract(Duration(days: selectedDate.weekday - 1));
+      return '${fmt(monday)} – ${fmt(monday.add(const Duration(days: 6)))}';
+    }
+    return fmt(selectedDate);
+  }
+
+  Future<void> chooseDate() async {
+    final chosen = await showDatePicker(
+      context: context,
+      initialDate: selectedDate,
+      firstDate: DateTime(2020),
+      lastDate: DateTime.now(),
+      helpText: bucket == 'monthly'
+          ? 'Elige un día del mes'
+          : bucket == 'yearly'
+              ? 'Elige un día del año'
+          : bucket == 'weekly'
+              ? 'Elige un día de la semana'
+              : 'Elige un día',
+    );
+    if (chosen == null || !mounted) return;
+    setState(() {
+      selectedDate = DateTime(chosen.year, chosen.month, chosen.day);
+      snapshot = load();
+    });
+  }
+
+  Future<Map<String, dynamic>> load() async {
+    late DateTime start, end, previousStart, previousEnd;
+    if (bucket == 'yearly') {
+      start = DateTime(selectedDate.year, 1, 1);
+      end = DateTime(selectedDate.year, 12, 31);
+      previousStart = DateTime(selectedDate.year - 1, 1, 1);
+      previousEnd = DateTime(selectedDate.year - 1, 12, 31);
+    } else if (bucket == 'weekly') {
+      start = selectedDate.subtract(Duration(days: selectedDate.weekday - 1));
+      end = start.add(const Duration(days: 6));
+      previousStart = start.subtract(const Duration(days: 7));
+      previousEnd = start.subtract(const Duration(days: 1));
+    } else if (bucket == 'monthly') {
+      start = DateTime(selectedDate.year, selectedDate.month, 1);
+      end = DateTime(selectedDate.year, selectedDate.month + 1, 0);
+      previousStart = DateTime(selectedDate.year, selectedDate.month - 1, 1);
+      previousEnd = start.subtract(const Duration(days: 1));
+    } else {
+      start = DateTime(selectedDate.year, selectedDate.month, selectedDate.day);
+      end = start;
+      previousStart = start.subtract(const Duration(days: 1));
+      previousEnd = previousStart;
+    }
+    final trendBucket = bucket == 'daily'
+        ? 'hourly'
+        : bucket == 'yearly'
+            ? 'monthly'
+            : 'daily';
+    final data = await Future.wait([
+      reportsWithOfflineCache(api: widget.api, database: widget.database,
+          start: fmt(start), end: fmt(end), bucket: trendBucket),
+      reportsWithOfflineCache(api: widget.api, database: widget.database,
+          start: fmt(previousStart), end: fmt(previousEnd), bucket: trendBucket),
+    ]);
+    return {'current': data[0], 'previous': data[1]};
+  }
+
+  List<Map<String, dynamic>> rows(Map<String, dynamic> report, String key) =>
+      (report[key] as List? ?? const []).whereType<Map>()
+          .map((row) => Map<String, dynamic>.from(row)).toList();
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Estadísticas'), actions: [
+      IconButton(tooltip: 'Actualizar', onPressed: () => setState(() => snapshot = load()), icon: const Icon(Icons.refresh)),
+    ]),
+    body: FutureBuilder<Map<String, dynamic>>(
+      future: snapshot,
+      builder: (context, state) {
+        if (state.connectionState != ConnectionState.done) return const Center(child: CircularProgressIndicator());
+        if (state.hasError) return EmptyCard(state.error.toString());
+        final data = state.data ?? const <String, dynamic>{};
+        final current = data['current'] as Map<String, dynamic>? ?? const {};
+        final previous = data['previous'] as Map<String, dynamic>? ?? const {};
+        final summary = current['summary'] as Map<String, dynamic>? ?? const {};
+        final oldSummary = previous['summary'] as Map<String, dynamic>? ?? const {};
+        final total = _asNum(summary['ingresos']);
+        final oldTotal = _asNum(oldSummary['ingresos']);
+        final change = oldTotal == 0 ? null : (total - oldTotal) / oldTotal * 100;
+        final coverage = _asNum(current['cost_coverage_pct']).toInt();
+        final purchases = current['inventory_purchases'] as Map? ?? const {};
+        return ListView(padding: const EdgeInsets.all(14), children: [
+          SegmentedButton<String>(
+            segments: const [ButtonSegment(value: 'daily', label: Text('Día')), ButtonSegment(value: 'weekly', label: Text('Semana')), ButtonSegment(value: 'monthly', label: Text('Mes')), ButtonSegment(value: 'yearly', label: Text('Año'))],
+            selected: {bucket},
+            onSelectionChanged: (value) => setState(() { bucket = value.first; snapshot = load(); }),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: OutlinedButton.icon(
+              onPressed: chooseDate,
+              icon: const Icon(Icons.calendar_month),
+              label: Text(selectedPeriodLabel),
+            ),
+          ),
+          if (current['_offline'] == true || previous['_offline'] == true)
+            const Card(color: Color(0xFFFFF1E8), child: ListTile(leading: Icon(Icons.cloud_off, color: orange), title: Text('Datos guardados en el teléfono'), subtitle: Text('Algunas ventas de otros dispositivos pueden faltar hasta recuperar internet.'))),
+          if (_asNum(current['_pending_count']) > 0)
+            Card(color: const Color(0xFFFFF7E8), child: ListTile(leading: const Icon(Icons.sync, color: orange), title: const Text('Incluye operaciones locales'), subtitle: Text('${current['_pending_count']} operaciones pendientes de sincronizar.'))),
+          Text('Comparación con el período anterior', style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+          GridView.count(shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), crossAxisCount: 2, childAspectRatio: 1.55, crossAxisSpacing: 8, mainAxisSpacing: 8, children: [
+            Metric(title: 'Ingresos', value: cash(total), icon: Icons.payments, color: green),
+            Metric(title: 'Variación', value: change == null ? 'Sin base' : '${change >= 0 ? '+' : ''}${change.toStringAsFixed(1)}%', icon: change != null && change < 0 ? Icons.trending_down : Icons.trending_up, color: change != null && change < 0 ? orange : green),
+            Metric(title: 'Ventas', value: '${summary['tickets'] ?? 0}', icon: Icons.receipt_long, color: Colors.blue),
+            Metric(title: 'Ticket promedio', value: cash(summary['ticket_promedio']), icon: Icons.shopping_bag_outlined, color: green),
+          ]),
+          StatisticsChartCard(title: bucket == 'daily' ? 'Ventas por hora' : bucket == 'yearly' ? 'Ventas por mes' : 'Evolución de ventas', subtitle: bucket == 'daily' ? 'Ingresos durante el día seleccionado' : bucket == 'yearly' ? 'Ingresos de cada mes del año seleccionado' : 'Ingresos por día del período seleccionado', data: rows(current, 'sales_trend'), labelKey: 'bucket', valueKey: 'total', color: green, money: true),
+          StatisticsChartCard(title: 'Ventas por día de la semana', subtitle: 'Días con mayor movimiento', data: rows(current, 'peak_weekdays'), labelKey: 'weekday', valueKey: 'tickets', color: Colors.blue),
+          StatisticsChartCard(title: 'Horas pico', subtitle: 'Ventas registradas por hora', data: rows(current, 'peak_hours'), labelKey: 'hora', valueKey: 'ventas', color: orange),
+          StatisticsRankingCard(title: 'Productos más vendidos', data: rows(current, 'products').take(8).toList(), labelKey: 'producto', valueKey: 'unidades'),
+          StatisticsRankingCard(title: 'Productos con menos ventas', data: rows(current, 'products_slowest'), labelKey: 'product', valueKey: 'units'),
+          StatisticsRankingCard(title: 'Categorías más vendidas', data: rows(current, 'categories'), labelKey: 'category', valueKey: 'units'),
+          StatisticsBreakdownCard(title: 'Ventas por método de pago', data: rows(current, 'payment_methods'), labelKey: 'method', valueKey: 'total', money: true),
+          StatisticsBreakdownCard(title: 'Domicilios', data: rows(current, 'delivery_modes'), labelKey: 'modality', valueKey: 'tickets', labels: const {'DOMICILIO': 'Con domicilio', 'SIN_DOMICILIO': 'Sin domicilio'}),
+          Text('Gastos, compras y utilidad', style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
+          GridView.count(shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), crossAxisCount: 2, childAspectRatio: 1.55, crossAxisSpacing: 8, mainAxisSpacing: 8, children: [
+            Metric(title: 'Gastos operativos', value: cash(summary['gastos']), icon: Icons.money_off, color: orange),
+            Metric(title: 'Compras inventario', value: cash(purchases['total']), icon: Icons.inventory_2, color: Colors.blue),
+            Metric(title: 'Costo de venta', value: cash(summary['costo']), icon: Icons.receipt, color: orange),
+            Metric(title: 'Utilidad estimada', value: cash(summary['utilidad_neta']), icon: Icons.trending_up, color: green),
+          ]),
+          StatisticsBreakdownCard(title: 'Gastos operativos por pago', data: rows(current, 'expenses_by_payment'), labelKey: 'method', valueKey: 'total', money: true),
+          Card(child: ListTile(leading: Icon(coverage >= 100 ? Icons.verified : Icons.info_outline, color: coverage >= 100 ? green : orange), title: Text('Costos registrados en $coverage% de las ventas'), subtitle: const Text('La utilidad es estimada y mejora cuando se completan costos de insumos y recetas.'))),
+        ]);
+      },
+    ),
+  );
+}
+
+class StatisticsChartCard extends StatelessWidget {
+  const StatisticsChartCard({super.key, required this.title, required this.subtitle, required this.data, required this.labelKey, required this.valueKey, required this.color, this.money = false});
+  final String title, subtitle, labelKey, valueKey;
+  final List<Map<String, dynamic>> data;
+  final Color color;
+  final bool money;
+
+  String label(Object? value) {
+    final text = value?.toString() ?? '';
+    if (labelKey == 'hora' ||
+        (labelKey == 'bucket' && RegExp(r'^\d{2}$').hasMatch(text))) {
+      return '${text.padLeft(2, '0')}:00';
+    }
+    if (labelKey == 'weekday') {
+      const names = ['Do', 'Lu', 'Ma', 'Mi', 'Ju', 'Vi', 'Sa'];
+      final day = int.tryParse(text);
+      return day != null && day >= 0 && day < names.length ? names[day] : text;
+    }
+    if (text.length == 10) {
+      const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+      final month = int.tryParse(text.substring(5, 7));
+      final day = text.substring(8);
+      return month != null && month >= 1 && month <= 12
+          ? '$day ${months[month - 1]}'
+          : day;
+    }
+    if (text.contains('-W')) return 'Sem ${text.split('-W').last}';
+    if (text.length == 7) {
+      const months = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+      final month = int.tryParse(text.substring(5, 7));
+      return month != null && month >= 1 && month <= 12
+          ? months[month - 1]
+          : text.substring(5);
+    }
+    return text;
+  }
+
+  String compactValue(Object? value) {
+    final number = _asNum(value).toDouble();
+    if (!money) return number.toStringAsFixed(0);
+    if (number >= 1000000) return '\$${(number / 1000000).toStringAsFixed(1)}M';
+    if (number >= 100000) return '\$${(number / 1000).toStringAsFixed(0)}k';
+    if (number >= 1000) return '\$${(number / 1000).toStringAsFixed(1)}k';
+    return '\$${number.toStringAsFixed(0)}';
+  }
+
+  String axisDescription() {
+    final x = labelKey == 'weekday'
+        ? 'día de la semana'
+        : labelKey == 'hora' ||
+                (labelKey == 'bucket' &&
+                    data.any((row) => RegExp(r'^\d{2}$').hasMatch(row['bucket']?.toString() ?? '')))
+            ? 'hora del día'
+            : labelKey == 'bucket' &&
+                    data.any((row) => (row['bucket']?.toString() ?? '').length == 7)
+                ? 'mes del año'
+                : 'fecha';
+    final y = money ? 'ingresos en pesos' : 'cantidad de ventas';
+    return 'Cada barra: $x · altura: $y';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = data.where((row) => _asNum(row[valueKey]) > 0).toList();
+    final maximum = visible.isEmpty
+        ? 0
+        : visible.map((row) => _asNum(row[valueKey])).reduce((a, b) => a > b ? a : b);
+    final maximumLabel = money ? cash(maximum) : '${maximum.toStringAsFixed(0)} ventas';
+    return Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+      Text(subtitle, style: const TextStyle(color: Colors.black54, fontSize: 12)),
+      if (visible.isEmpty) const SizedBox(height: 120, child: Center(child: Text('Sin datos para este período')))
+      else ...[
+        SizedBox(height: 160, width: double.infinity, child: CustomPaint(painter: _StatisticsBarPainter(values: visible.map((row) => _asNum(row[valueKey]).toDouble()).toList(), labels: visible.map((row) => label(row[labelKey])).toList(), valuesText: visible.length <= 12 ? visible.map((row) => compactValue(row[valueKey])).toList() : const [], color: color))),
+        Padding(padding: const EdgeInsets.only(top: 2), child: Text(axisDescription(), style: const TextStyle(fontSize: 11, color: Colors.black54))),
+        Text('Máximo en el gráfico: $maximumLabel', style: const TextStyle(fontSize: 12, color: Colors.black54)),
+      ],
+    ])));
+  }
+}
+
+class _StatisticsBarPainter extends CustomPainter {
+  const _StatisticsBarPainter({required this.values, required this.labels, required this.valuesText, required this.color});
+  final List<double> values;
+  final List<String> labels;
+  final List<String> valuesText;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const margin = 8.0;
+    const labelHeight = 34.0;
+    final height = size.height - labelHeight - margin;
+    final width = size.width - margin * 2;
+    final maxValue = values.fold<double>(0, (max, value) => value > max ? value : max);
+    if (maxValue <= 0 || values.isEmpty) return;
+    final guide = Paint()..color = const Color(0xFFE6E4DF)..strokeWidth = 1;
+    for (var i = 0; i <= 3; i++) {
+      final y = margin + height * i / 3;
+      canvas.drawLine(Offset(margin, y), Offset(margin + width, y), guide);
+    }
+    final slot = width / values.length;
+    final barWidth = slot * (values.length > 12 ? 0.52 : 0.62);
+    for (var i = 0; i < values.length; i++) {
+      final barHeight = height * values[i] / maxValue;
+      final x = margin + slot * i + (slot - barWidth) / 2;
+      final y = margin + height - barHeight;
+      canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(x, y, barWidth, barHeight), const Radius.circular(4)), Paint()..color = color.withOpacity(0.84));
+      if (valuesText.length == values.length) {
+        final valueText = TextPainter(text: TextSpan(text: valuesText[i], style: const TextStyle(color: Colors.black87, fontSize: 8, fontWeight: FontWeight.w600)), textDirection: TextDirection.ltr, maxLines: 1)..layout(maxWidth: slot);
+        valueText.paint(canvas, Offset(margin + slot * i + (slot - valueText.width) / 2, (y - 14).clamp(0.0, size.height).toDouble()));
+      }
+      final text = TextPainter(text: TextSpan(text: labels[i], style: const TextStyle(color: Colors.black54, fontSize: 9)), textDirection: TextDirection.ltr, maxLines: 1)..layout(maxWidth: slot);
+      text.paint(canvas, Offset(margin + slot * i + (slot - text.width) / 2, margin + height + 5));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _StatisticsBarPainter old) => old.values != values || old.labels != labels || old.valuesText != valuesText || old.color != color;
+}
+
+class StatisticsRankingCard extends StatelessWidget {
+  const StatisticsRankingCard({super.key, required this.title, required this.data, required this.labelKey, required this.valueKey});
+  final String title, labelKey, valueKey;
+  final List<Map<String, dynamic>> data;
+
+  @override
+  Widget build(BuildContext context) {
+    final maxValue = data.fold<double>(0, (max, row) { final value = _asNum(row[valueKey]).toDouble(); return value > max ? value : max; });
+    return Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+      if (data.isEmpty) const Padding(padding: EdgeInsets.only(top: 8), child: Text('Sin datos para este período')),
+      ...data.take(8).map((row) {
+        final value = _asNum(row[valueKey]).toDouble();
+        return Padding(padding: const EdgeInsets.only(top: 10), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [Expanded(child: Text(row[labelKey]?.toString() ?? 'Sin nombre')), Text('${value.toStringAsFixed(value == value.roundToDouble() ? 0 : 1)} uds.')]),
+          const SizedBox(height: 4),
+          LinearProgressIndicator(value: maxValue == 0 ? 0 : value / maxValue, minHeight: 5, borderRadius: BorderRadius.circular(6), color: green, backgroundColor: const Color(0xFFE8E6E1)),
+        ]));
+      }),
+    ])));
+  }
+}
+
+class StatisticsBreakdownCard extends StatelessWidget {
+  const StatisticsBreakdownCard({super.key, required this.title, required this.data, required this.labelKey, required this.valueKey, this.money = false, this.labels = const {}});
+  final String title, labelKey, valueKey;
+  final List<Map<String, dynamic>> data;
+  final bool money;
+  final Map<String, String> labels;
+
+  @override
+  Widget build(BuildContext context) => Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
+    if (data.isEmpty) const Padding(padding: EdgeInsets.only(top: 8), child: Text('Sin datos para este período')),
+    ...data.map((row) {
+      final key = row[labelKey]?.toString() ?? '';
+      return ListTile(contentPadding: EdgeInsets.zero, dense: true, title: Text(labels[key] ?? key), subtitle: row['tickets'] == null ? null : Text('${row['tickets']} ventas'), trailing: Text(money ? cash(row[valueKey]) : '${row[valueKey] ?? 0}', style: const TextStyle(fontWeight: FontWeight.w700)));
+    }),
+  ])));
+}
+
+class DeliveredSales extends StatefulWidget {
+  const DeliveredSales({super.key, required this.api, required this.database});
+  final ApiClient api;
+  final PosDatabase database;
 
   @override
   State<DeliveredSales> createState() => _DeliveredSalesState();
 }
 
 class _DeliveredSalesState extends State<DeliveredSales> {
-  late Future<List<Map<String, dynamic>>> sales = widget.api.salesHistory();
+  late Future<List<Map<String, dynamic>>> sales = salesHistoryWithOfflineCache(
+    api: widget.api,
+    database: widget.database,
+  );
 
-  void reload() => setState(() => sales = widget.api.salesHistory());
+  void reload() => setState(() {
+    sales = salesHistoryWithOfflineCache(
+      api: widget.api,
+      database: widget.database,
+    );
+  });
+
+  Future<void> deleteSale(Map<String, dynamic> sale) async {
+    final reference = sale['reference']?.toString() ?? '';
+    if (reference.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Eliminar venta'),
+        content: Text(
+          '¿Eliminar la venta de ${sale['customer_name'] ?? 'Cliente'} por ${cash(sale['total'])}? Se excluirá de los ingresos y se devolverán al inventario los insumos descontados.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Volver'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Eliminar venta'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.database.deleteSale(reference);
+      reload();
+      final token = await widget.api.token;
+      if (token != null) {
+        unawaited(widget.api.sync(widget.database).catchError((_) {}));
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Venta eliminada del historial.')),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo eliminar la venta: $error')),
+        );
+      }
+    }
+  }
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -4326,13 +6396,38 @@ class _DeliveredSalesState extends State<DeliveredSales> {
             'Todavía no hay ventas confirmadas guardadas.',
           );
         }
+        final offline = rows.any((row) => row['_offline'] == true);
+        final pendingRows = rows.any((row) => row['_pending'] == true);
         return RefreshIndicator(
           onRefresh: () async => reload(),
-          child: ListView.builder(
+          child: ListView(
             padding: const EdgeInsets.all(12),
-            itemCount: rows.length,
-            itemBuilder: (context, index) =>
-                DeliveredSaleCard(sale: rows[index]),
+            children: [
+              if (offline)
+                const Card(
+                  color: Color(0xFFFFF1E8),
+                  child: ListTile(
+                    leading: Icon(Icons.cloud_off, color: orange),
+                    title: Text('Historial guardado en este teléfono'),
+                    subtitle: Text('Puede no incluir ventas recientes.'),
+                  ),
+                ),
+              if (pendingRows)
+                const Card(
+                  color: Color(0xFFFFF7E8),
+                  child: ListTile(
+                    leading: Icon(Icons.sync, color: orange),
+                    title: Text('Ventas locales incluidas'),
+                    subtitle: Text('Se guardaron en el teléfono y se sincronizarán con D1 cuando haya conexión.'),
+                  ),
+                ),
+              ...rows.map((row) => DeliveredSaleCard(
+                    sale: row,
+                    onDelete: row['type'] == 'VENTA' && row['order_id'] == null
+                        ? () => deleteSale(row)
+                        : null,
+                  )),
+            ],
           ),
         );
       },
@@ -4341,20 +6436,14 @@ class _DeliveredSalesState extends State<DeliveredSales> {
 }
 
 class DeliveredSaleCard extends StatelessWidget {
-  const DeliveredSaleCard({super.key, required this.sale});
+  const DeliveredSaleCard({super.key, required this.sale, this.onDelete});
   final Map<String, dynamic> sale;
+  final VoidCallback? onDelete;
 
   @override
   Widget build(BuildContext context) {
     final isQuickSale = sale['type'] == 'VENTA';
-    final isWhatsApp = sale['source'] == 'WHATSAPP';
-    final sourceLabel = isQuickSale
-        ? isWhatsApp
-              ? 'WhatsApp'
-              : 'Venta local'
-        : isWhatsApp
-        ? 'WhatsApp'
-        : 'Pedido local';
+    final sourceLabel = isQuickSale ? 'Venta' : 'Pedido';
     final modality = isQuickSale
         ? sale['modality']?.toString() == 'DOMICILIO'
               ? 'Domicilio'
@@ -4385,15 +6474,20 @@ class DeliveredSaleCard extends StatelessWidget {
                   child: Text(
                     sale['customer_name']?.toString().isNotEmpty == true
                         ? sale['customer_name'].toString()
-                        : isWhatsApp
-                        ? 'Cliente WhatsApp'
-                        : 'Cliente local',
+                        : 'Cliente',
                     style: const TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w800,
                     ),
                   ),
                 ),
+                if (onDelete != null)
+                  IconButton(
+                    onPressed: onDelete,
+                    tooltip: 'Eliminar venta',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.delete_outline, color: Colors.red),
+                  ),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 9,
@@ -4419,6 +6513,14 @@ class DeliveredSaleCard extends StatelessWidget {
               '${reference.isEmpty ? '' : '#$reference · '}${sale['sold_at'] ?? ''}',
               style: const TextStyle(color: Colors.black54, fontSize: 12),
             ),
+            if (sale['_pending'] == true)
+              const Padding(
+                padding: EdgeInsets.only(top: 5),
+                child: Text(
+                  'Guardada en este teléfono · pendiente de sincronizar',
+                  style: TextStyle(color: orange, fontWeight: FontWeight.w700),
+                ),
+              ),
             if (phone.isNotEmpty) Text('Celular: $phone'),
             const Divider(height: 22),
             ...items.map((value) {
